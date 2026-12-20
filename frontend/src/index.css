@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 220 60% 97%;
+    --foreground: 222 47% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 11%;
+    --primary: 222 47% 11%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 214 40% 94%;
+    --secondary-foreground: 222 47% 11%;
+    --muted: 214 40% 94%;
+    --muted-foreground: 215 16% 45%;
+    --accent: 214 60% 93%;
+    --accent-foreground: 222 47% 11%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214 32% 88%;
+    --input: 214 32% 86%;
+    --ring: 221 83% 53%;
+    --radius: 1rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply text-foreground antialiased;
+    background-color: #eef3ff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    letter-spacing: -0.01em;
+  }
+
+  /* iOS-like aurora backdrop behind the frosted glass surfaces */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background:
+      radial-gradient(60rem 40rem at 6% -12%, rgba(129, 140, 248, 0.5), transparent 62%),
+      radial-gradient(52rem 36rem at 102% -6%, rgba(56, 189, 248, 0.4), transparent 60%),
+      radial-gradient(46rem 34rem at 58% 112%, rgba(244, 114, 182, 0.3), transparent 60%),
+      radial-gradient(40rem 30rem at -4% 104%, rgba(52, 211, 153, 0.24), transparent 60%),
+      linear-gradient(160deg, #eef2ff 0%, #f5f3ff 45%, #ecfeff 100%);
+  }
+}
+
+@layer components {
+  .glass {
+    @apply rounded-3xl border border-white/60 bg-white/55 shadow-glass backdrop-blur-2xl;
+  }
+  .glass-strong {
+    @apply rounded-3xl border border-white/70 bg-white/80 shadow-glass backdrop-blur-2xl;
+  }
+  .glass-soft {
+    @apply rounded-2xl border border-white/50 bg-white/45 backdrop-blur-xl;
+  }
+  .glass-pill {
+    @apply rounded-full border border-white/60 bg-white/60 backdrop-blur-xl;
+  }
+  .glass-field {
+    @apply rounded-2xl border border-white/70 bg-white/70 shadow-inner backdrop-blur-xl;
+  }
+  .text-gradient {
+    @apply bg-gradient-to-r from-blue-600 via-indigo-500 to-violet-600 bg-clip-text text-transparent;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}

@@ -1,0 +1,137 @@
+# 媒体识别与流转流水线
+
+## 1. 总览
+
+```text
+inbox（递归扫描，跳过 skip_dirs）
+  │  发现视频文件 + 同名伴随文件（字幕/音轨/字体）+ 同级 Fonts 目录
+  ▼
+[1] ffprobe 远程探测：ffprobe 请求本机 /internal/probe/{fileId}（仅容器内可见的 Range 代理）→
+    代理把 Range 头转发到光鸭签名链接 → ffprobe 只读取头部/尾部等元数据（mp4 的 moov、mkv 的 cues 等），
+    不下载完整视频、不落盘；超时由 probeTimeoutSecs 控制（-rw_timeout）
+  │   失败 → failed/probe_failed
+  ▼
+[2] 文件名解析：标题 / 年份 / 季集（SxxExx、1x02、第N集、[01]）/ 组名
+  ▼
+[3] TMDB 匹配（带代理）
+  │   · 有季集特征 → 搜 tv；否则搜 movie
+  │   · 标题相似度 + 年份加权；多候选或低于 min_match_score → failed/unmatched（保存候选）
+  │   · 初始最高分 < 0.9 时补查候选的 TMDB alternative_titles + translations（多语言译名），
+  │     用「主标题 / 原名 / 全部别名译名」取最高相似度重新打分（解决英文文件名 vs 仅返回中文本地化名+日文原名 → 0 分，
+  │     如 GIRLS BAND CRY → 少女乐队的呐喊 / ガールズバンドクライ，别名含 Girls Band Cry 后得分 1.0）
+  │   · TMDB 搜索结果与别名/译名做进程内 30 分钟缓存（搜索 key 含语言/年份/关键词；别名 key 含类型/ID/语言），
+  │     逐集扫描/全部重试时同一作品只请求一次详情
+  │   · 手动重匹配：failed 页填 TMDB ID / 选候选 → 从 failed 目录继续流转
+  ▼
+[4] 作品（work）与条目（work_item）同步
+  │   · 单部电影 → kind=movie，1 个 item
+  │   · 属于 TMDB 合集（belongs_to_collection）→ kind=collection，合集内每部电影 1 个 item
+  │   · 剧集 → kind=tv，S00–Sxx 每集 1 个 item（含特别篇）
+  │   · 条目已存在（重复文件）→ failed/duplicate
+  ▼
+[5] 分类：按「设置 → 分类规则」匹配分类目录（电影：genres/original_language/production_countries/keywords；剧集：genres/original_language/origin_country/keywords）
+  │   · 规则按顺序先匹配先得；字段内逗号=任一命中，跨字段=同时满足，`-值`=排除；无条件规则为兜底
+  │   · 已有作品（合集追加影片 / 剧集追加单集）沿用原 category；新作品写入分类名，未启用或无命中则无分类目录
+  ▼
+[6] 生成目标路径与文件名（命名模板 + 探测参数 + TMDB 元数据）
+  │   重命名伴随文件：字幕语言后缀规范化；音轨/字体同名随行
+  ▼
+[7] 写入：确保云盘目录（流转目录/分类?/作品目录…）→ 移动视频与伴随文件 → 重命名
+  │   失败 → 回滚，文件移入 failed/transfer_failed
+  ▼
+[8] 重算作品完整度
+  │   完整 → 作品目录移到 staging/<分类?>/；不完整 → 移到 incomplete/<分类?>（分类目录为空则直接在流转目录下）
+  ▼
+[9] 清理空目录（跳过 root 与 5 个流转目录本身）
+```
+
+## 2. 流转目录
+
+| 目录 | 内容 |
+|---|---|
+| `root` | 云盘根目录（设置里选定），其下生成标准子目录 |
+| `inbox` | 扫描入口；只读扫描 + 移出文件，不删除用户其它文件 |
+| `staging` | 已识别、已重命名、完整度满足的作品（待用户二次确认） |
+| `incomplete` | 作品存在缺失（合集缺电影 / 剧集缺集），或用户忽略后仍不完整 |
+| `failed` | 无法处理：`unmatched` / `probe_failed` / `duplicate` / `transfer_failed` / `error` |
+| `library` | 用户在「中转站」确认后移入的媒体库 |
+
+- 不完整的**单部电影**（不属于合集）永远是完整的，直接进入 `staging`。
+- 所有移动操作后执行 `cleanup_empty_dirs`，**永不清理 `root` 和 5 个流转目录本身**。
+
+## 3. 目标目录结构（默认模板）
+
+```text
+staging|incomplete|library/
+├─ 华语电影/                                                  # 分类目录（空分类时省略此级）
+│  ├─ 钢铁侠 (2008) [1726]/                                   # 独立电影
+│  │  └─ 钢铁侠 (2008) [1726] - 1080p h264 aac HDR10.mkv
+│  └─ 漫威电影合集 [86311]/                                    # 系列电影（合集）
+│     └─ 钢铁侠 (2008) [1726]/
+│        └─ 钢铁侠 (2008) [1726] - 1080p h264 aac.mkv
+└─ 日韩剧集/
+   └─ 绝命毒师 (2008) [1396]/                                 # 剧集
+      ├─ Season 00/
+      └─ Season 01/
+         └─ 绝命毒师 - S01E01 - 试播集 [1080p h264 aac].mkv
+```
+
+默认分类规则：电影「纪录片 → 动画电影 → 演唱会（音乐 + concert 关键词）→ 华语电影 → 日韩电影 → 欧美电影 → 其他电影」；剧集「国漫 → 日漫 → 儿童（10762 且非动画）→ 欧美动漫 → 其他动漫 → 纪录片 → 国内综艺 → 国外综艺 → 华语剧集 → 日韩剧集 → 欧美剧集 → 其他剧集」。规则与顺序均可在「设置 → 分类规则」编辑或恢复默认；分类名同时作为目录名。
+
+模板均可在「设置 → 命名模板」修改，详见 `06-naming-tokens.md`。
+
+## 4. 伴随文件处理
+
+- **伴随文件**：与视频同目录、主文件名（去掉扩展名）完全相同（大小写不敏感）的文件。
+  - 字幕：`.ass .ssa .srt .sup .sub .idx .vtt`
+  - 音轨：`.mka .flac .opus .aac .ac3 .eac3 .dts .thd .m4a .mp3 .wav`
+  - 字体：`.ttf .otf .ttc .woff .woff2`
+- **同级 Fonts 目录**：视频所在目录下若存在 `Fonts` / `fonts` 子目录，其中的字体文件随视频一起移动到目标作品/季目录的 `Fonts/` 下，保留原文件名。
+- **不处理**：`.nfo`、海报/图片（`.jpg .jpeg .png .webp .bmp`）、`.txt`、`.url` 等一律不移动、不改名、不删除。
+- 字幕/音轨重命名为「视频新主名 + `.语言标记` + 原扩展名」；无法识别语言标记时保留原主名后缀之外的部分（如 `.default` 丢弃，只保留规范化语言标签）；没有语言标签的字幕直接使用新主名。
+- 规范化规则见 `05-subtitle-language.md`。
+
+## 5. 跳过目录（默认，可编辑）
+
+`CDs, SPs, Scans, Extras, Bonus, OST, Menu, NCOP, NCED, PV, CM, Samples, Fonts, Subs, Storyboards`
+
+- 大小写不敏感，支持 `*` 通配（如 `SP*`）。
+- 扫描时不进入跳过目录；但它们作为「同级 Fonts 目录 / 同名伴随文件」被显式引用时仍会随视频一起移动。
+- `sample` / `trailer` 开头的样例文件不视为正片（按文件名以 `sample` 结尾或包含 `.sample.` 判定）。
+
+## 6. 失败码
+
+| code | 含义 | 去向 |
+|---|---|---|
+| `probe_failed` | ffprobe 失败/超时/缺少 ffprobe | `failed/probe_failed` |
+| `unmatched` | TMDB 无结果、低置信度或多候选 | `failed/unmatched` |
+| `parse_failed` | 无法解析出有效标题 | `failed/unmatched` |
+| `duplicate` | 作品内该条目已有文件 | `failed/duplicate` |
+| `transfer_failed` | 移动/重命名/建目录失败 | `failed/transfer_failed`（写回原处失败时记录在库） |
+| `error` | 其它内部错误 | `failed/error`（同上） |
+
+失败文件保存最近一次候选列表（`media_files.candidates`），前端可手动指定 `movie/tv + tmdbId` 后重跑。
+
+## 7. 手动重匹配（电影 / 剧集两套逻辑）
+
+入口：① 「失败文件」页的手动匹配；② 「中转站 / 不完整 / 媒体库」作品详情中的文件列表（展示 `原始文件名 → 当前文件名`）点「重匹配」。
+
+1. `POST /api/media/{id}/rematch { tmdbType, tmdbId, season?, episode? }`：
+   - **电影**（`tmdbType=movie`）：直接使用 `tmdbId`（属于合集时自动归入合集）。
+   - **剧集**（`tmdbType=tv`）：使用 `tmdbId + season + episode` 关联条目；参数缺失时回退到原始文件名解析出的季集，仍缺失返回 400。
+2. 后端先调用 TMDB 校验该电影/剧集可获取（失败直接报错，不改动现有文件与作品）。
+3. 解除该文件与旧作品的关联：`work_items.present=false`；若旧作品已无任何文件则删除作品记录（其云盘空目录由随后的清理步骤移除），否则重算旧作品完整度与位置；清空该文件的旧伴随文件记录。
+4. 设置 `forced=true` 并写入新的 `tmdb_type/tmdb_id/season_number/episode_number`，然后复用**已保存的真实 ffprobe 结果**与**原始文件名解析结果**（不改用已被重命名的当前文件名）重新进入落盘流程：生成新名字 → 移动到新作品目录（剧集为 `<剧集目录>/Season XX/`）→ 伴随文件按新主名重新移动/重命名 → 清理空目录 → 重算完整度。
+5. 若新匹配仍失败（如剧集不存在该集），文件进入 `failed/…`，返回的 `item.status="failed"` 附带原因，可在失败页继续重试/重匹配。
+
+## 8. 事件（SSE）
+
+`GET /api/events?token=<JWT>` 持续推送：
+
+| type | 说明 |
+|---|---|
+| `task` | 扫描任务进度（id、status、total、processed、succeeded、failed、message） |
+| `work` | 作品新增/状态变化/忽略变化 |
+| `alert` | 新提醒（未播内容已播出/上映、发现新内容） |
+| `notify` | 简短提示（用于前端 toast） |
+| `log` | 活动日志（仪表盘实时流） |

@@ -1,0 +1,764 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::sync::{Mutex, RwLock};
+
+use crate::error::{AppError, AppResult};
+use crate::settings::{self, GuangyaSession};
+
+pub const ACCOUNT_BASE: &str = "https://account.guangyapan.com";
+pub const API_BASE: &str = "https://api.guangyapan.com";
+pub const CLIENT_ID: &str = "aMe-8VSlkrbQXpUR";
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudFile {
+    pub file_id: String,
+    pub parent_id: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub gcid: String,
+    pub res_type: i64,
+    pub is_dir: bool,
+    pub ctime: i64,
+    pub utime: i64,
+}
+
+fn vstr(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn vnum(v: &Value) -> i64 {
+    match v {
+        Value::Number(n) => n.as_i64().unwrap_or(0),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn parse_cloud_file(v: &Value) -> Option<CloudFile> {
+    let file_id = vstr(&v["fileId"]);
+    if file_id.is_empty() {
+        return None;
+    }
+    let res_type = vnum(&v["resType"]);
+    Some(CloudFile {
+        file_id,
+        parent_id: vstr(&v["parentId"]),
+        file_name: vstr(&v["fileName"]),
+        file_size: vnum(&v["fileSize"]),
+        gcid: vstr(&v["gcid"]).to_ascii_uppercase(),
+        res_type,
+        is_dir: res_type == 2,
+        ctime: vnum(&v["ctime"]),
+        utime: vnum(&v["utime"]),
+    })
+}
+
+fn snippet(s: &str) -> String {
+    let t: String = s.chars().take(300).collect();
+    t
+}
+
+fn header_map(pairs: &[(&'static str, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (k, v) in pairs {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            map.insert(name, value);
+        }
+    }
+    map
+}
+
+fn traceparent() -> String {
+    let trace = format!("{:032x}", rand::random::<u128>());
+    let parent = format!("{:016x}", rand::random::<u64>());
+    format!("00-{trace}-{parent}-01")
+}
+
+fn api_message(v: &Value) -> String {
+    for key in ["error_description", "msg", "error", "message"] {
+        let s = vstr(&v[key]);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    snippet(&v.to_string())
+}
+
+fn api_is_auth_invalid(v: &Value) -> bool {
+    let code = vnum(&v["code"]);
+    if code == 401 || code == 403 {
+        return true;
+    }
+    let msg = format!("{} {} {}", vstr(&v["msg"]), vstr(&v["error"]), vstr(&v["message"])).to_lowercase();
+    msg.contains("unauthenticated") || msg.contains("无效token") || msg.contains("authorize failed")
+}
+
+pub struct GuangyaManager {
+    http: reqwest::Client,
+    download_http: reqwest::Client,
+    pool: PgPool,
+    key: [u8; 32],
+    pub device_id: String,
+    session: RwLock<GuangyaSession>,
+    refresh_lock: Mutex<()>,
+}
+
+impl GuangyaManager {
+    pub async fn new(pool: PgPool, key: [u8; 32], device_id: String) -> AppResult<Arc<Self>> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(40))
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|e| AppError::internal(format!("build http client failed: {e}")))?;
+        let download_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|e| AppError::internal(format!("build download client failed: {e}")))?;
+        let session = settings::load_session(&pool, &key).await?;
+        Ok(Arc::new(Self {
+            http,
+            download_http,
+            pool,
+            key,
+            device_id,
+            session: RwLock::new(session),
+            refresh_lock: Mutex::new(()),
+        }))
+    }
+
+    pub async fn session(&self) -> GuangyaSession {
+        self.session.read().await.clone()
+    }
+
+    pub async fn is_logged_in(&self) -> bool {
+        self.session.read().await.logged_in()
+    }
+
+    pub fn account_base(&self) -> &'static str {
+        ACCOUNT_BASE
+    }
+
+    async fn persist(&self, session: &GuangyaSession) -> AppResult<()> {
+        settings::save_session(&self.pool, &self.key, session).await?;
+        *self.session.write().await = session.clone();
+        Ok(())
+    }
+
+    pub async fn logout(&self) -> AppResult<()> {
+        self.persist(&GuangyaSession::default()).await
+    }
+
+    fn account_headers(&self) -> HeaderMap {
+        let sign = format!("wdi10.{}{:032x}", self.device_id, rand::random::<u128>());
+        header_map(&[
+            ("accept", "application/json, text/plain, */*".into()),
+            ("content-type", "application/json".into()),
+            ("origin", "https://www.guangyapan.com".into()),
+            ("referer", "https://www.guangyapan.com/".into()),
+            ("user-agent", USER_AGENT.into()),
+            ("x-client-id", CLIENT_ID.into()),
+            ("x-client-version", "0.0.1".into()),
+            ("x-device-id", self.device_id.clone()),
+            ("x-device-model", "chrome%2F147.0.0.0".into()),
+            ("x-device-name", "PC-Chrome".into()),
+            ("x-device-sign", sign),
+            ("x-net-work-type", "NONE".into()),
+            ("x-os-version", "MacIntel".into()),
+            ("x-platform-version", "1".into()),
+            ("x-protocol-version", "301".into()),
+            ("x-provider-name", "NONE".into()),
+            ("x-sdk-version", "9.0.2".into()),
+        ])
+    }
+
+    async fn account_post(
+        &self,
+        path: &str,
+        body: &Value,
+        extra: &[(&'static str, String)],
+        bearer: Option<&str>,
+        treat_http_error_as_response: bool,
+    ) -> AppResult<Value> {
+        let mut headers = self.account_headers();
+        for (k, v) in extra {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+        if let Some(token) = bearer {
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                headers.insert(HeaderName::from_static("authorization"), value);
+            }
+        }
+        let resp = self
+            .http
+            .post(format!("{ACCOUNT_BASE}{path}"))
+            .headers(headers)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| AppError::Upstream(format!("光鸭账号接口请求失败: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if (status.is_client_error() || status.is_server_error()) && !treat_http_error_as_response {
+            if !val.is_null() {
+                return Err(AppError::Upstream(format!(
+                    "光鸭账号接口 {path} 失败: {}",
+                    api_message(&val)
+                )));
+            }
+            return Err(AppError::Upstream(format!(
+                "光鸭账号接口 {path} 失败: HTTP {status} {}",
+                snippet(&text)
+            )));
+        }
+        if val.is_null() {
+            return Err(AppError::Upstream(format!(
+                "光鸭账号接口 {path} 返回异常: HTTP {status} {}",
+                snippet(&text)
+            )));
+        }
+        Ok(val)
+    }
+
+    // ---------- Login: SMS ----------
+
+    pub async fn sms_start(&self, phone: &str) -> AppResult<Value> {
+        let init = self
+            .account_post(
+                "/v1/shield/captcha/init",
+                &json!({
+                    "client_id": CLIENT_ID,
+                    "action": "POST:/v1/auth/verification",
+                    "device_id": self.device_id,
+                    "meta": { "phone_number": phone },
+                }),
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        let captcha = vstr(&init["captcha_token"]);
+        if captcha.is_empty() {
+            let url = vstr(&init["url"]);
+            if !url.is_empty() {
+                return Err(AppError::Upstream(format!(
+                    "光鸭要求完成人机验证，请先在浏览器打开并完成验证后重试: {url}"
+                )));
+            }
+            return Err(AppError::Upstream(format!(
+                "获取光鸭验证码 token 失败: {}",
+                api_message(&init)
+            )));
+        }
+        let send = self
+            .account_post(
+                "/v1/auth/verification",
+                &json!({ "phone_number": phone, "target": "ANY", "client_id": CLIENT_ID }),
+                &[("x-captcha-token", captcha.clone())],
+                None,
+                true,
+            )
+            .await?;
+        let verification_id = vstr(&send["verification_id"]);
+        if verification_id.is_empty() {
+            return Err(AppError::Upstream(format!(
+                "发送短信验证码失败: {}",
+                api_message(&send)
+            )));
+        }
+        Ok(json!({
+            "verificationId": verification_id,
+            "captchaToken": captcha,
+        }))
+    }
+
+    pub async fn sms_complete(
+        &self,
+        phone: &str,
+        code: &str,
+        verification_id: &str,
+        captcha_token: &str,
+    ) -> AppResult<Value> {
+        let verify = self
+            .account_post(
+                "/v1/auth/verification/verify",
+                &json!({
+                    "verification_id": verification_id,
+                    "verification_code": code,
+                    "client_id": CLIENT_ID,
+                }),
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        let verification_token = vstr(&verify["verification_token"]);
+        if verification_token.is_empty() {
+            return Err(AppError::Upstream(format!(
+                "短信验证码校验失败: {}",
+                api_message(&verify)
+            )));
+        }
+        let signin = self
+            .account_post(
+                "/v1/auth/signin",
+                &json!({
+                    "verification_code": code,
+                    "verification_token": verification_token,
+                    "username": phone,
+                    "client_id": CLIENT_ID,
+                }),
+                &[("x-captcha-token", captcha_token.to_string())],
+                None,
+                true,
+            )
+            .await?;
+        let session = self.apply_token_response(&signin).await?;
+        Ok(session_summary(&session))
+    }
+
+    // ---------- Login: QR (device code OAuth) ----------
+
+    pub async fn qr_start(&self) -> AppResult<Value> {
+        let resp = self
+            .account_post(
+                "/v1/auth/device/code",
+                &json!({ "scope": "user", "client_id": CLIENT_ID }),
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        let device_code = vstr(&resp["device_code"]);
+        if device_code.is_empty() {
+            return Err(AppError::Upstream(format!(
+                "获取扫码登录设备码失败: {}",
+                api_message(&resp)
+            )));
+        }
+        Ok(json!({
+            "deviceCode": device_code,
+            "userCode": vstr(&resp["user_code"]),
+            "verificationUri": vstr(&resp["verification_uri"]),
+            "verificationUriComplete": vstr(&resp["verification_uri_complete"]),
+            "interval": resp["interval"].as_i64().unwrap_or(5).max(2),
+            "expiresIn": resp["expires_in"].as_i64().unwrap_or(300),
+        }))
+    }
+
+    pub async fn qr_poll(&self, device_code: &str) -> AppResult<Value> {
+        let resp = self
+            .account_post(
+                "/v1/auth/token",
+                &json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "device_code": device_code,
+                    "client_id": CLIENT_ID,
+                }),
+                &[],
+                None,
+                true,
+            )
+            .await?;
+        if !vstr(&resp["access_token"]).is_empty() {
+            let session = self.apply_token_response(&resp).await?;
+            return Ok(json!({ "status": "success", "user": session.user }));
+        }
+        let err = vstr(&resp["error"]);
+        let desc = vstr(&resp["error_description"]);
+        let status = match err.as_str() {
+            "authorization_pending" | "slow_down" => "pending",
+            "expired_token" => "expired",
+            "access_denied" => "denied",
+            _ => "error",
+        };
+        Ok(json!({
+            "status": status,
+            "message": if !desc.is_empty() { desc } else { api_message(&resp) },
+        }))
+    }
+
+    async fn apply_token_response(&self, resp: &Value) -> AppResult<GuangyaSession> {
+        let access_token = vstr(&resp["access_token"]);
+        if access_token.is_empty() {
+            return Err(AppError::Upstream(format!(
+                "光鸭登录失败: {}",
+                api_message(resp)
+            )));
+        }
+        let previous = self.session.read().await.clone();
+        let refresh_token = {
+            let rt = vstr(&resp["refresh_token"]);
+            if rt.is_empty() {
+                previous.refresh_token
+            } else {
+                rt
+            }
+        };
+        let expires_in = resp["expires_in"].as_i64();
+        let mut session = GuangyaSession {
+            access_token,
+            refresh_token,
+            expires_at: expires_in.map(|s| Utc::now().timestamp() + s),
+            user: None,
+            logged_in_at: Some(Utc::now().timestamp()),
+        };
+        session.user = self.user_me_with(&session.access_token).await.ok();
+        self.persist(&session).await?;
+        Ok(session)
+    }
+
+    // ---------- Account ----------
+
+    pub async fn user_me(&self) -> AppResult<Value> {
+        let session = self.session.read().await.clone();
+        if !session.logged_in() {
+            return Err(AppError::Unauthorized("光鸭云盘未登录".into()));
+        }
+        self.user_me_with(&session.access_token).await
+    }
+
+    async fn user_me_with(&self, token: &str) -> AppResult<Value> {
+        let headers = self.account_headers();
+        let resp = self
+            .http
+            .get(format!("{ACCOUNT_BASE}/v1/user/me"))
+            .headers(headers)
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if status.is_client_error() || status.is_server_error() || val.is_null() {
+            return Err(AppError::Upstream(format!("获取光鸭用户信息失败: HTTP {status}")));
+        }
+        Ok(val)
+    }
+
+    pub async fn refresh(&self) -> AppResult<GuangyaSession> {
+        self.refresh_impl(false).await
+    }
+
+    /// Refreshes the access token. When `force` is true the expiry pre-check is skipped
+    /// (used after a 401/403 from the API even if the local expiry still looks valid).
+    async fn refresh_impl(&self, force: bool) -> AppResult<GuangyaSession> {
+        let _guard = self.refresh_lock.lock().await;
+        if !force {
+            let current = self.session.read().await.clone();
+            if !current.logged_in() {
+                return Err(AppError::Unauthorized("光鸭云盘未登录".into()));
+            }
+            if let Some(exp) = current.expires_at {
+                if Utc::now().timestamp() < exp - 60 {
+                    return Ok(current);
+                }
+            }
+        }
+        let current = self.session.read().await.clone();
+        if current.refresh_token.is_empty() {
+            return Err(AppError::Unauthorized("光鸭登录已失效，请重新登录".into()));
+        }
+        let resp = self
+            .account_post(
+                "/v1/auth/token",
+                &json!({
+                    "client_id": CLIENT_ID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": current.refresh_token,
+                }),
+                &[("x-action", "401".into())],
+                None,
+                true,
+            )
+            .await?;
+        let access_token = vstr(&resp["access_token"]);
+        if access_token.is_empty() {
+            return Err(AppError::Unauthorized(format!(
+                "光鸭登录已失效，请重新登录: {}",
+                api_message(&resp)
+            )));
+        }
+        let new_refresh = vstr(&resp["refresh_token"]);
+        let expires_in = resp["expires_in"].as_i64();
+        let session = GuangyaSession {
+            access_token,
+            refresh_token: if new_refresh.is_empty() {
+                current.refresh_token
+            } else {
+                new_refresh
+            },
+            expires_at: expires_in.map(|s| Utc::now().timestamp() + s),
+            user: current.user.clone(),
+            logged_in_at: current.logged_in_at,
+        };
+        self.persist(&session).await?;
+        Ok(session)
+    }
+
+    // ---------- API calls ----------
+
+    pub async fn post_api(&self, path: &str, body: Value) -> AppResult<Value> {
+        let mut refreshed = false;
+        loop {
+            let mut session = self.session.read().await.clone();
+            if !session.logged_in() {
+                return Err(AppError::Unauthorized("光鸭云盘未登录".into()));
+            }
+            if let Some(exp) = session.expires_at {
+                if Utc::now().timestamp() >= exp - 60 && !refreshed {
+                    self.refresh().await?;
+                    session = self.session.read().await.clone();
+                }
+            }
+            let headers = header_map(&[
+                ("accept", "application/json, text/plain, */*".into()),
+                ("content-type", "application/json".into()),
+                ("origin", "https://www.guangyapan.com".into()),
+                ("referer", "https://www.guangyapan.com/".into()),
+                ("user-agent", USER_AGENT.into()),
+                ("did", self.device_id.clone()),
+                ("dt", "4".into()),
+                ("authorization", format!("Bearer {}", session.access_token)),
+                ("traceparent", traceparent()),
+            ]);
+            let resp = self
+                .http
+                .post(format!("{API_BASE}{path}"))
+                .headers(headers)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| AppError::Upstream(format!("光鸭接口 {path} 请求失败: {e}")))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if (status.as_u16() == 401 || status.as_u16() == 403 || api_is_auth_invalid(&val))
+                && !refreshed
+                && !session.refresh_token.is_empty()
+            {
+                refreshed = true;
+                self.refresh_impl(true).await?;
+                continue;
+            }
+            if status.is_client_error() || status.is_server_error() {
+                if !val.is_null() && !api_message(&val).is_empty() {
+                    return Err(AppError::Upstream(format!(
+                        "光鸭接口 {path} 失败: {}",
+                        api_message(&val)
+                    )));
+                }
+                return Err(AppError::Upstream(format!(
+                    "光鸭接口 {path} 失败: HTTP {status} {}",
+                    snippet(&text)
+                )));
+            }
+            if val.is_null() {
+                return Err(AppError::Upstream(format!(
+                    "光鸭接口 {path} 返回非 JSON: {}",
+                    snippet(&text)
+                )));
+            }
+            return Ok(val);
+        }
+    }
+
+    pub async fn api_data(&self, path: &str, body: Value) -> AppResult<Value> {
+        let val = self.post_api(path, body).await?;
+        let code = vnum(&val["code"]);
+        let msg = vstr(&val["msg"]);
+        let ok = code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success");
+        if !ok {
+            return Err(AppError::Upstream(format!(
+                "光鸭接口 {path} 失败: {msg} (code {code})"
+            )));
+        }
+        Ok(val["data"].clone())
+    }
+
+    // ---------- File system ----------
+
+    pub async fn list_page(&self, parent_id: &str, page: i64, page_size: i64) -> AppResult<(Vec<CloudFile>, i64)> {
+        let data = self
+            .api_data(
+                "/userres/v1/file/get_file_list",
+                json!({
+                    "parentId": parent_id,
+                    "page": page,
+                    "pageSize": page_size,
+                    "orderBy": 3,
+                    "sortType": 1,
+                }),
+            )
+            .await?;
+        let total = vnum(&data["total"]);
+        let list = data["list"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(parse_cloud_file).collect())
+            .unwrap_or_default();
+        Ok((list, total))
+    }
+
+    pub async fn list_all(&self, parent_id: &str) -> AppResult<Vec<CloudFile>> {
+        const PAGE_SIZE: i64 = 100;
+        let mut out: Vec<CloudFile> = Vec::new();
+        for page in 0..10_000 {
+            let (list, total) = self.list_page(parent_id, page, PAGE_SIZE).await?;
+            let count = list.len() as i64;
+            out.extend(list);
+            if count < PAGE_SIZE {
+                break;
+            }
+            if total > 0 && out.len() as i64 >= total {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn create_dir(&self, parent_id: &str, name: &str) -> AppResult<CloudFile> {
+        let data = self
+            .api_data(
+                "/nd.bizuserres.s/v1/file/create_dir",
+                json!({ "parentId": parent_id, "dirName": name, "failIfNameExist": false }),
+            )
+            .await?;
+        let mut file = parse_cloud_file(&data).ok_or_else(|| {
+            AppError::Upstream(format!("创建目录成功但返回数据异常: {data}"))
+        })?;
+        file.is_dir = true;
+        file.res_type = 2;
+        if file.parent_id.is_empty() {
+            file.parent_id = parent_id.to_string();
+        }
+        Ok(file)
+    }
+
+    pub async fn rename(&self, file_id: &str, new_name: &str) -> AppResult<()> {
+        self.api_data(
+            "/nd.bizuserres.s/v1/file/rename",
+            json!({ "fileId": file_id, "newName": new_name }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn move_files(&self, file_ids: &[String], parent_id: &str) -> AppResult<()> {
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let data = self
+            .api_data(
+                "/nd.bizuserres.s/v1/file/move_file",
+                json!({ "fileIds": file_ids, "parentId": parent_id }),
+            )
+            .await?;
+        let task_id = vstr(&data["taskId"]);
+        if !task_id.is_empty() {
+            self.wait_task(&task_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_files(&self, file_ids: &[String]) -> AppResult<()> {
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let data = self
+            .api_data(
+                "/nd.bizuserres.s/v1/file/delete_file",
+                json!({ "fileIds": file_ids }),
+            )
+            .await?;
+        let task_id = vstr(&data["taskId"]);
+        if !task_id.is_empty() {
+            self.wait_task(&task_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn wait_task(&self, task_id: &str) -> AppResult<()> {
+        for _ in 0..60 {
+            let data = self
+                .api_data("/nd.bizuserres.s/v1/get_task_status", json!({ "taskId": task_id }))
+                .await?;
+            let status = vnum(&data["status"]);
+            match status {
+                2 => return Ok(()),
+                -1 | 3 => {
+                    return Err(AppError::Upstream(format!(
+                        "光鸭异步任务失败 (task {task_id}, status {status})"
+                    )))
+                }
+                _ => tokio::time::sleep(Duration::from_millis(300)).await,
+            }
+        }
+        Err(AppError::Upstream(format!("光鸭异步任务超时 (task {task_id})")))
+    }
+
+    pub async fn download_url(&self, file_id: &str) -> AppResult<String> {
+        let data = self
+            .api_data(
+                "/nd.bizuserres.s/v1/get_res_download_url",
+                json!({ "fileId": file_id }),
+            )
+            .await?;
+        let url = {
+            let signed = vstr(&data["signedURL"]);
+            if signed.is_empty() {
+                vstr(&data["downloadUrl"])
+            } else {
+                signed
+            }
+        };
+        if url.is_empty() {
+            return Err(AppError::Upstream("光鸭未返回下载链接".into()));
+        }
+        Ok(url)
+    }
+
+    pub async fn assets(&self) -> AppResult<Value> {
+        self.api_data("/nd.bizassets.s/v1/get_assets", json!({})).await
+    }
+
+    /// Shared streaming client (no overall timeout) used by the internal Range probe proxy.
+    pub fn download_client(&self) -> &reqwest::Client {
+        &self.download_http
+    }
+}
+
+pub fn session_summary(session: &GuangyaSession) -> Value {
+    let user = session.user.clone().unwrap_or(Value::Null);
+    let nickname = {
+        let n = vstr(&user["nickname"]);
+        if !n.is_empty() { n } else { vstr(&user["name"]) }
+    };
+    json!({
+        "loggedIn": session.logged_in(),
+        "expiresAt": session.expires_at,
+        "loggedInAt": session.logged_in_at,
+        "user": user,
+        "nickname": nickname,
+    })
+}

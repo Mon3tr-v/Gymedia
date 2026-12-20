@@ -1,0 +1,1879 @@
+pub mod mover;
+pub mod works;
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{Datelike, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::bus::{log_activity, publish};
+use crate::error::{AppError, AppResult};
+use crate::guangya::CloudFile;
+use crate::media::classify::{self, ClassificationSettings, ClassifyInput};
+use crate::media::naming::{self, NameContext, Scope};
+use crate::media::parser::{self, ParsedMedia};
+use crate::media::probe::{self, MediaProbe};
+use crate::media::subtitle::{self, CompanionRole};
+use crate::media::{is_sample_name, is_video_ext};
+use crate::models::{MediaFileRow, TaskRow, WorkItemRow};
+use crate::settings::{self, Directories, FlowDir, NamingSettings, ScanSettings};
+use crate::state::AppState;
+use crate::tmdb::{self, TmdbClient, TvDetail};
+use works::{SyncSummary, TmdbSyncCtx, WorkMetaInput};
+
+pub struct ScanContext {
+    pub tmdb: TmdbClient,
+    pub naming: NamingSettings,
+    pub scan: ScanSettings,
+    pub dirs: Directories,
+    pub classification: ClassificationSettings,
+    pub min_score: f64,
+    pub today: NaiveDate,
+    pub region: String,
+}
+
+impl ScanContext {
+    pub async fn load(state: &AppState) -> AppResult<Self> {
+        let s = settings::load_settings(&state.pool, &state.crypto_key).await?;
+        let tmdb = TmdbClient::new(&s.tmdb)?;
+        let min_score = s.scan.min_match_score.clamp(0.0, 1.0);
+        let region = s.tmdb.region.clone();
+        Ok(Self {
+            tmdb,
+            naming: s.naming,
+            scan: s.scan,
+            dirs: s.directories,
+            classification: s.classification,
+            min_score,
+            today: Utc::now().date_naive(),
+            region,
+        })
+    }
+}
+
+fn keyword_tokens(items: &[tmdb::KeywordItem]) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len() * 2);
+    for k in items {
+        let name = k.name.trim().to_lowercase();
+        if !name.is_empty() {
+            out.push(name);
+        }
+        out.push(k.id.to_string());
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Candidate {
+    pub tmdb_type: String,
+    pub tmdb_id: i64,
+    pub title: String,
+    pub original_title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub score: f64,
+}
+
+enum MatchDecision {
+    Matched(i64),
+    Failed { reason: String },
+}
+
+fn norm_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur: Vec<usize> = vec![0; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        for j in 1..=m {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
+}
+
+fn title_similarity(a: &str, b: &str) -> f64 {
+    let na = norm_title(a);
+    let nb = norm_title(b);
+    if na.is_empty() || nb.is_empty() {
+        return 0.0;
+    }
+    if na == nb {
+        return 1.0;
+    }
+    let ca: Vec<char> = na.chars().collect();
+    let cb: Vec<char> = nb.chars().collect();
+    if na.contains(&nb) || nb.contains(&na) {
+        let short = ca.len().min(cb.len()) as f64;
+        let long = ca.len().max(cb.len()) as f64;
+        return 0.80 + 0.15 * (short / long);
+    }
+    let dist = levenshtein(&ca, &cb) as f64;
+    let maxlen = ca.len().max(cb.len()) as f64;
+    (1.0 - dist / maxlen).max(0.0)
+}
+
+fn score_title(queries: &[String], cand_title: &str, cand_orig: &str) -> f64 {
+    let mut best = 0.0_f64;
+    for q in queries {
+        best = best
+            .max(title_similarity(q, cand_title))
+            .max(title_similarity(q, cand_orig));
+    }
+    best
+}
+
+/// 候选标题相似度：主标题 / 原名 + TMDB 别名与多语言译名。
+/// 解决文件名使用英文标题、而 TMDB 在 zh-CN 下只返回本地化标题与原名时的 0 分问题
+/// （例如 GIRLS BAND CRY → 少女乐队的呐喊 / ガールズバンドクライ）。
+fn score_candidate_title(
+    queries: &[String],
+    cand_title: &str,
+    cand_orig: &str,
+    aliases: &[String],
+) -> f64 {
+    let mut best = score_title(queries, cand_title, cand_orig);
+    for q in queries {
+        for a in aliases {
+            best = best.max(title_similarity(q, a));
+        }
+    }
+    best
+}
+
+/// 初始最高分低于该值时，才补查候选的 TMDB 别名/多语言译名重新打分（避免正常匹配时多发详情请求）。
+const ALIAS_ENRICH_BELOW: f64 = 0.9;
+
+/// 对低置信度候选批量补查 TMDB 别名/译名并重算分数（别名结果有进程内缓存）。
+async fn enrich_candidates_with_aliases(
+    tmdb: &TmdbClient,
+    kind: &str,
+    parsed: &ParsedMedia,
+    out: &mut [Candidate],
+) {
+    if out.is_empty() {
+        return;
+    }
+    let best = out.iter().map(|c| c.score).fold(0.0_f64, f64::max);
+    if best >= ALIAS_ENRICH_BELOW {
+        return;
+    }
+    let aliases: Vec<Vec<String>> = futures::future::join_all(out.iter().map(|c| {
+        let id = c.tmdb_id;
+        async move {
+            let res = if kind == "tv" {
+                tmdb.tv_match_titles(id).await
+            } else {
+                tmdb.movie_match_titles(id).await
+            };
+            res.unwrap_or_default()
+        }
+    }))
+    .await;
+    for (c, alias) in out.iter_mut().zip(aliases) {
+        if alias.is_empty() {
+            continue;
+        }
+        let raw = score_candidate_title(&parsed.title_queries, &c.title, &c.original_title, &alias);
+        c.score = adjust_year(raw, parsed.year, c.year);
+    }
+}
+
+fn adjust_year(score: f64, parsed_year: Option<i32>, cand_year: Option<i32>) -> f64 {
+    let s = match (parsed_year, cand_year) {
+        (Some(p), Some(c)) => {
+            let d = (p - c).abs();
+            if d == 0 {
+                score
+            } else if d == 1 {
+                score - 0.08
+            } else {
+                score - 0.35
+            }
+        }
+        (Some(_), None) => score - 0.05,
+        _ => score,
+    };
+    (s.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+}
+
+async fn search_movie_candidates(tmdb: &TmdbClient, parsed: &ParsedMedia) -> AppResult<Vec<Candidate>> {
+    let mut out: Vec<Candidate> = Vec::new();
+    for q in &parsed.title_queries {
+        let mut results = tmdb.search_movie(q, parsed.year).await?;
+        if results.is_empty() {
+            results = tmdb.search_movie(q, None).await?;
+        }
+        if results.is_empty() {
+            continue;
+        }
+        for r in results.into_iter().take(12) {
+            if out.iter().any(|c| c.tmdb_id == r.id) {
+                continue;
+            }
+            let cy = tmdb::parse_date(&r.release_date).map(|d| d.year());
+            let s = adjust_year(
+                score_title(&parsed.title_queries, &r.title, &r.original_title),
+                parsed.year,
+                cy,
+            );
+            out.push(Candidate {
+                tmdb_type: "movie".into(),
+                tmdb_id: r.id,
+                title: r.title,
+                original_title: r.original_title,
+                year: cy,
+                overview: r.overview,
+                poster_path: r.poster_path,
+                score: s,
+            });
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    enrich_candidates_with_aliases(tmdb, "movie", parsed, &mut out).await;
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(8);
+    Ok(out)
+}
+
+async fn search_tv_candidates(tmdb: &TmdbClient, parsed: &ParsedMedia) -> AppResult<Vec<Candidate>> {
+    let mut out: Vec<Candidate> = Vec::new();
+    for q in &parsed.title_queries {
+        let mut results = tmdb.search_tv(q, parsed.year).await?;
+        if results.is_empty() {
+            results = tmdb.search_tv(q, None).await?;
+        }
+        if results.is_empty() {
+            continue;
+        }
+        for r in results.into_iter().take(12) {
+            if out.iter().any(|c| c.tmdb_id == r.id) {
+                continue;
+            }
+            let cy = tmdb::parse_date(&r.first_air_date).map(|d| d.year());
+            let s = adjust_year(
+                score_title(&parsed.title_queries, &r.name, &r.original_name),
+                parsed.year,
+                cy,
+            );
+            out.push(Candidate {
+                tmdb_type: "tv".into(),
+                tmdb_id: r.id,
+                title: r.name,
+                original_title: r.original_name,
+                year: cy,
+                overview: r.overview,
+                poster_path: r.poster_path,
+                score: s,
+            });
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    enrich_candidates_with_aliases(tmdb, "tv", parsed, &mut out).await;
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(8);
+    Ok(out)
+}
+
+/// Interactive TMDB search used by the re-match dialog (keyword or filename text → candidates).
+pub async fn search_tmdb(
+    state: &AppState,
+    kind: &str,
+    query: &str,
+    year: Option<i32>,
+) -> AppResult<Vec<Candidate>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(AppError::bad("请输入要搜索的片名或文件名关键词"));
+    }
+    let st = settings::load_settings(&state.pool, &state.crypto_key).await?;
+    let tmdb = TmdbClient::new(&st.tmdb)?;
+    let parsed = ParsedMedia {
+        raw: q.to_string(),
+        title: q.to_string(),
+        title_queries: vec![q.to_string()],
+        year,
+        kind_hint: kind.to_string(),
+        ..Default::default()
+    };
+    if kind == "tv" {
+        search_tv_candidates(&tmdb, &parsed).await
+    } else {
+        search_movie_candidates(&tmdb, &parsed).await
+    }
+}
+
+fn decide(cands: &[Candidate], min_score: f64) -> MatchDecision {
+    let Some(best) = cands.first() else {
+        return MatchDecision::Failed {
+            reason: "TMDB 搜索无结果".into(),
+        };
+    };
+    if best.score < min_score {
+        return MatchDecision::Failed {
+            reason: format!(
+                "匹配度过低（最高 {:.2} < 阈值 {:.2}）：{}",
+                best.score, min_score, best.title
+            ),
+        };
+    }
+    if let Some(second) = cands.get(1) {
+        if second.tmdb_id != best.tmdb_id && second.score >= min_score && second.score >= best.score - 0.03 {
+            return MatchDecision::Failed {
+                reason: format!("存在多个相近候选：{} 与 {}", best.title, second.title),
+            };
+        }
+    }
+    MatchDecision::Matched(best.tmdb_id)
+}
+
+// ---------- Inbox discovery ----------
+
+struct InboxSnapshot {
+    videos: Vec<CloudFile>,
+    files_by_parent: HashMap<String, Vec<CloudFile>>,
+    dirs_by_parent: HashMap<String, Vec<CloudFile>>,
+    rel_by_parent: HashMap<String, String>,
+}
+
+fn dir_skipped(name: &str, patterns: &[String]) -> bool {
+    let lname = name.trim().to_lowercase();
+    patterns.iter().any(|p| {
+        let p = p.trim().to_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(prefix) = p.strip_suffix('*') {
+            lname.starts_with(prefix)
+        } else {
+            lname == p
+        }
+    })
+}
+
+async fn discover_inbox(
+    state: &AppState,
+    dirs: &Directories,
+    scan: &ScanSettings,
+) -> AppResult<InboxSnapshot> {
+    let inbox = dirs.require_flow(FlowDir::Inbox)?;
+    let mut snap = InboxSnapshot {
+        videos: Vec::new(),
+        files_by_parent: HashMap::new(),
+        dirs_by_parent: HashMap::new(),
+        rel_by_parent: HashMap::new(),
+    };
+    let mut stack: Vec<(String, String)> = vec![(inbox.id.clone(), format!("/{}", inbox.name))];
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(inbox.id.clone());
+    while let Some((dir_id, rel)) = stack.pop() {
+        let children = state
+            .guangya
+            .list_all(&dir_id)
+            .await
+            .map_err(|e| AppError::upstream(format!("列出目录失败（{rel}）：{e}")))?;
+        let mut files = Vec::new();
+        let mut sub_dirs = Vec::new();
+        for c in children {
+            if c.is_dir {
+                sub_dirs.push(c);
+            } else {
+                files.push(c);
+            }
+        }
+        for f in &files {
+            if is_video_ext(&subtitle::ext_of(&f.file_name)) && !is_sample_name(&f.file_name) {
+                snap.videos.push(f.clone());
+            }
+        }
+        snap.files_by_parent.insert(dir_id.clone(), files);
+        snap.rel_by_parent.insert(dir_id.clone(), rel.clone());
+        for d in &sub_dirs {
+            if dir_skipped(&d.file_name, &scan.skip_dirs) {
+                continue;
+            }
+            if visited.insert(d.file_id.clone()) {
+                snap.dirs_by_parent
+                    .entry(dir_id.clone())
+                    .or_default()
+                    .push(d.clone());
+                stack.push((d.file_id.clone(), format!("{rel}/{}", d.file_name)));
+            }
+        }
+    }
+    snap.videos
+        .sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    Ok(snap)
+}
+
+// ---------- Tasks ----------
+
+pub async fn get_task(pool: &sqlx::PgPool, id: i64) -> AppResult<TaskRow> {
+    let row: Option<TaskRow> = sqlx::query_as("SELECT * FROM tasks WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    row.ok_or_else(|| AppError::not_found(format!("任务 {id} 不存在")))
+}
+
+async fn emit_task(state: &AppState, task_id: i64) {
+    if let Ok(t) = get_task(&state.pool, task_id).await {
+        if let Ok(v) = serde_json::to_value(&t) {
+            publish(state, "task", v).await;
+        }
+    }
+}
+
+pub async fn start_scan(state: AppState) -> AppResult<TaskRow> {
+    let running: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM tasks WHERE kind = 'scan' AND status = 'running' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some((id,)) = running {
+        return Err(AppError::conflict(format!("已有扫描任务正在运行（#{id}）")));
+    }
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO tasks (kind, status, message) VALUES ('scan', 'running', '准备扫描…') RETURNING id",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    let st = state.clone();
+    tokio::spawn(async move {
+        run_scan(st, id).await;
+    });
+    get_task(&state.pool, id).await
+}
+
+pub async fn run_scan(state: AppState, task_id: i64) {
+    if let Err(e) = run_scan_inner(&state, task_id).await {
+        let msg = format!("{e}");
+        let _ = sqlx::query(
+            "UPDATE tasks SET status = 'failed', message = $1, finished_at = now() WHERE id = $2",
+        )
+        .bind(&msg)
+        .bind(task_id)
+        .execute(&state.pool)
+        .await;
+        emit_task(&state, task_id).await;
+        log_activity(
+            &state,
+            "error",
+            "scan",
+            &format!("扫描失败：{msg}"),
+            Some(json!({ "taskId": task_id })),
+        )
+        .await;
+    }
+}
+
+async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
+    if !state.guangya.is_logged_in().await {
+        return Err(AppError::bad("光鸭云盘未登录，请先在「设置 → 云盘账号」登录"));
+    }
+    let ctx = ScanContext::load(state).await?;
+    for f in FlowDir::ALL {
+        ctx.dirs.require_flow(f)?;
+    }
+    if ctx.dirs.root.as_ref().map(|r| r.id.is_empty()).unwrap_or(true) {
+        return Err(AppError::bad("尚未配置云盘根目录"));
+    }
+    log_activity(state, "info", "scan", "开始扫描 inbox", Some(json!({ "taskId": task_id }))).await;
+    let snap = discover_inbox(state, &ctx.dirs, &ctx.scan).await?;
+    let total = snap.videos.len() as i32;
+    sqlx::query("UPDATE tasks SET total = $1, message = $2 WHERE id = $3")
+        .bind(total)
+        .bind(format!("发现 {total} 个视频文件"))
+        .bind(task_id)
+        .execute(&state.pool)
+        .await?;
+    emit_task(state, task_id).await;
+
+    let mut processed = 0i32;
+    let mut succeeded = 0i32;
+    let mut failed = 0i32;
+    for file in &snap.videos {
+        let existing: Option<(i64, String)> =
+            sqlx::query_as("SELECT id, status FROM media_files WHERE cloud_file_id = $1")
+                .bind(&file.file_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        let media_id = match existing {
+            Some((id, status)) => {
+                if status != "pending" && status != "probing" {
+                    processed += 1;
+                    sqlx::query("UPDATE tasks SET processed = $1 WHERE id = $2")
+                        .bind(processed)
+                        .bind(task_id)
+                        .execute(&state.pool)
+                        .await?;
+                    emit_task(state, task_id).await;
+                    continue;
+                }
+                id
+            }
+            None => {
+                let rel = snap
+                    .rel_by_parent
+                    .get(&file.parent_id)
+                    .cloned()
+                    .unwrap_or_else(|| "/inbox".into());
+                let rel_path = format!("{rel}/{}", file.file_name);
+                let ext = subtitle::ext_of(&file.file_name);
+                let (id,): (i64,) = sqlx::query_as(
+                    "INSERT INTO media_files (cloud_file_id, parent_id, name, original_name, ext, size, cloud_path, status) \
+                     VALUES ($1, $2, $3, $3, $4, $5, $6, 'pending') RETURNING id",
+                )
+                .bind(&file.file_id)
+                .bind(&file.parent_id)
+                .bind(&file.file_name)
+                .bind(&ext)
+                .bind(file.file_size)
+                .bind(&rel_path)
+                .fetch_one(&state.pool)
+                .await?;
+                id
+            }
+        };
+        sqlx::query("UPDATE tasks SET message = $1 WHERE id = $2")
+            .bind(format!("处理中：{}", file.file_name))
+            .bind(task_id)
+            .execute(&state.pool)
+            .await?;
+        emit_task(state, task_id).await;
+        let siblings = snap.files_by_parent.get(&file.parent_id).cloned().unwrap_or_default();
+        let sib_dirs = snap.dirs_by_parent.get(&file.parent_id).cloned().unwrap_or_default();
+        let rel = snap.rel_by_parent.get(&file.parent_id).cloned().unwrap_or_else(|| "/inbox".into());
+        match process_media_file(state, &ctx, media_id, file, &siblings, &sib_dirs, &rel).await {
+            Ok(true) => succeeded += 1,
+            Ok(false) => failed += 1,
+            Err(e) => {
+                failed += 1;
+                log_activity(
+                    state,
+                    "error",
+                    "scan",
+                    &format!("处理 {} 异常：{e}", file.file_name),
+                    Some(json!({ "mediaId": media_id })),
+                )
+                .await;
+            }
+        }
+        processed += 1;
+        sqlx::query("UPDATE tasks SET processed = $1, succeeded = $2, failed = $3 WHERE id = $4")
+            .bind(processed)
+            .bind(succeeded)
+            .bind(failed)
+            .bind(task_id)
+            .execute(&state.pool)
+            .await?;
+        emit_task(state, task_id).await;
+    }
+    let _ = works::cleanup_flow_dirs(state).await;
+    let msg = format!("扫描完成：共 {total} 个视频，成功 {succeeded}，失败 {failed}");
+    sqlx::query(
+        "UPDATE tasks SET status = 'success', processed = $1, succeeded = $2, failed = $3, message = $4, finished_at = now() WHERE id = $5",
+    )
+    .bind(processed)
+    .bind(succeeded)
+    .bind(failed)
+    .bind(&msg)
+    .bind(task_id)
+    .execute(&state.pool)
+    .await?;
+    emit_task(state, task_id).await;
+    log_activity(state, "info", "scan", &msg, Some(json!({ "taskId": task_id }))).await;
+    Ok(())
+}
+
+// ---------- Per-file processing ----------
+
+struct ProcessFail {
+    code: &'static str,
+    reason: String,
+    candidates: Option<Vec<Candidate>>,
+}
+
+impl From<AppError> for ProcessFail {
+    fn from(e: AppError) -> Self {
+        Self {
+            code: "error",
+            reason: e.to_string(),
+            candidates: None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for ProcessFail {
+    fn from(e: sqlx::Error) -> Self {
+        ProcessFail::from(AppError::from(e))
+    }
+}
+
+fn fail(code: &'static str, reason: impl Into<String>) -> ProcessFail {
+    ProcessFail {
+        code,
+        reason: reason.into(),
+        candidates: None,
+    }
+}
+
+pub async fn get_media(state: &AppState, id: i64) -> AppResult<MediaFileRow> {
+    let row: Option<MediaFileRow> = sqlx::query_as("SELECT * FROM media_files WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await?;
+    row.ok_or_else(|| AppError::not_found(format!("媒体文件 {id} 不存在")))
+}
+
+pub async fn process_media_file(
+    state: &AppState,
+    ctx: &ScanContext,
+    media_id: i64,
+    file: &CloudFile,
+    siblings: &[CloudFile],
+    sibling_dirs: &[CloudFile],
+    rel_dir: &str,
+) -> AppResult<bool> {
+    match process_media_file_core(state, ctx, media_id, file, siblings, sibling_dirs, rel_dir).await {
+        Ok(()) => Ok(true),
+        Err(pf) => {
+            fail_media_file(state, media_id, file, pf.code, &pf.reason, pf.candidates, siblings).await?;
+            Ok(false)
+        }
+    }
+}
+
+struct PlacePlan {
+    work_id: i64,
+    work_title: String,
+    item_ids: Vec<i64>,
+    /// 分类目录名（空字符串 = 未启用分类/未命中），位于流转目录与作品目录之间
+    category: String,
+    segments: Vec<String>,
+    final_stem: String,
+    final_name: String,
+    tmdb_type: &'static str,
+    tmdb_id: i64,
+    season: Option<i32>,
+    episode: Option<i32>,
+    episode_end: Option<i32>,
+    parsed: Value,
+    probe: Value,
+}
+
+async fn process_media_file_core(
+    state: &AppState,
+    ctx: &ScanContext,
+    media_id: i64,
+    file: &CloudFile,
+    siblings: &[CloudFile],
+    sibling_dirs: &[CloudFile],
+    _rel_dir: &str,
+) -> Result<(), ProcessFail> {
+    let row = get_media(state, media_id).await?;
+    sqlx::query("UPDATE media_files SET status = 'probing', updated_at = now() WHERE id = $1")
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+
+    // 1. Remote probe with ffprobe through the internal Range proxy (no full download).
+    // Re-matching an already probed file reuses the stored real probe result.
+    let ext = subtitle::ext_of(&file.file_name);
+    let reused_probe: Option<MediaProbe> = if row.forced {
+        row.probe
+            .clone()
+            .and_then(|v| serde_json::from_value::<MediaProbe>(v).ok())
+    } else {
+        None
+    };
+    let probe = match reused_probe {
+        Some(p) => p,
+        None => {
+            let probe_url = format!(
+                "{}/internal/probe/{}?token={}",
+                state.probe_base_url,
+                urlencoding::encode(&file.file_id),
+                urlencoding::encode(&state.probe_token)
+            );
+            probe::probe_source(&probe_url, &ctx.scan.ffprobe_path, ctx.scan.probe_timeout_secs)
+                .await
+                .map_err(|e| fail("probe_failed", e.to_string()))?
+        }
+    };
+    let probe_val = serde_json::to_value(&probe).unwrap_or(Value::Null);
+
+    // 2. Parse filename. For re-matching prefer the parse of the ORIGINAL filename captured at scan
+    // time, because the cloud file may already carry a renamed (previously matched) filename.
+    let stem = subtitle::stem_of(&file.file_name);
+    let mut parsed = if row.forced {
+        row.parsed
+            .clone()
+            .and_then(|v| serde_json::from_value::<ParsedMedia>(v).ok())
+            .unwrap_or_else(|| parser::parse_filename(stem))
+    } else {
+        parser::parse_filename(stem)
+    };
+    if row.forced {
+        if let Some(s) = row.season_number {
+            parsed.season = Some(s);
+        }
+        if let Some(e) = row.episode_number {
+            parsed.episode = Some(e);
+        }
+        if parsed.episode.is_some() {
+            parsed.kind_hint = "tv".into();
+            if parsed.season.is_none() {
+                parsed.season = Some(1);
+            }
+        }
+    }
+    let parsed_val = serde_json::to_value(&parsed).unwrap_or(Value::Null);
+    sqlx::query("UPDATE media_files SET parsed = $1, probe = $2, updated_at = now() WHERE id = $3")
+        .bind(&parsed_val)
+        .bind(&probe_val)
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+
+    // 3. Resolve TMDB entity
+    let (tmdb_type, tmdb_id): (String, i64) = if row.forced {
+        let ty = row.tmdb_type.clone().unwrap_or_default();
+        let id = row.tmdb_id.unwrap_or(0);
+        if (ty != "movie" && ty != "tv") || id <= 0 {
+            return Err(fail("error", "手动匹配缺少有效的 TMDB 类型或 ID"));
+        }
+        if ty == "tv" && parsed.episode.is_none() {
+            return Err(fail(
+                "parse_failed",
+                "该剧集文件无法从文件名或手动指定中确定集数",
+            ));
+        }
+        (ty, id)
+    } else {
+        if parsed.title.trim().is_empty() {
+            return Err(fail("parse_failed", "无法从文件名解析出有效标题"));
+        }
+        if parsed.kind_hint == "tv" {
+            let cands = search_tv_candidates(&ctx.tmdb, &parsed).await?;
+            let cands_val = serde_json::to_value(&cands).unwrap_or(Value::Null);
+            let _ = sqlx::query("UPDATE media_files SET candidates = $1 WHERE id = $2")
+                .bind(&cands_val)
+                .bind(media_id)
+                .execute(&state.pool)
+                .await;
+            match decide(&cands, ctx.min_score) {
+                MatchDecision::Matched(id) => ("tv".to_string(), id),
+                MatchDecision::Failed { reason } => {
+                    return Err(ProcessFail {
+                        code: "unmatched",
+                        reason,
+                        candidates: Some(cands),
+                    })
+                }
+            }
+        } else {
+            let cands = search_movie_candidates(&ctx.tmdb, &parsed).await?;
+            let cands_val = serde_json::to_value(&cands).unwrap_or(Value::Null);
+            let _ = sqlx::query("UPDATE media_files SET candidates = $1 WHERE id = $2")
+                .bind(&cands_val)
+                .bind(media_id)
+                .execute(&state.pool)
+                .await;
+            match decide(&cands, ctx.min_score) {
+                MatchDecision::Matched(id) => ("movie".to_string(), id),
+                MatchDecision::Failed { reason } => {
+                    return Err(ProcessFail {
+                        code: "unmatched",
+                        reason,
+                        candidates: Some(cands),
+                    })
+                }
+            }
+        }
+    };
+
+    if tmdb_type == "tv" {
+        process_tv(state, ctx, &row, file, siblings, sibling_dirs, &parsed, parsed_val, probe, probe_val, tmdb_id, ext).await
+    } else {
+        process_movie(state, ctx, &row, file, siblings, sibling_dirs, &parsed, parsed_val, probe, probe_val, tmdb_id, ext).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_movie(
+    state: &AppState,
+    ctx: &ScanContext,
+    row: &MediaFileRow,
+    file: &CloudFile,
+    siblings: &[CloudFile],
+    sibling_dirs: &[CloudFile],
+    parsed: &ParsedMedia,
+    parsed_val: Value,
+    probe: MediaProbe,
+    probe_val: Value,
+    movie_id: i64,
+    ext: String,
+) -> Result<(), ProcessFail> {
+    let detail = ctx
+        .tmdb
+        .movie_detail(movie_id)
+        .await
+        .map_err(|e| fail("error", format!("获取 TMDB 电影详情失败：{e}")))?;
+    let classify_input = ClassifyInput {
+        genres: detail.genres.iter().map(|g| g.id).collect(),
+        original_language: detail.original_language.clone(),
+        production_countries: detail
+            .production_countries
+            .iter()
+            .map(|c| c.iso_3166_1.clone())
+            .collect(),
+        origin_country: vec![],
+        keywords: keyword_tokens(&detail.keywords.keywords),
+    };
+    let computed_category =
+        classify::classify(&ctx.classification.movie, &classify_input).unwrap_or_default();
+    let rel_date = detail.regional_release_date(&ctx.region);
+    let year = rel_date.map(|d| d.year());
+    let released_now = match rel_date {
+        Some(d) => d <= ctx.today,
+        None => true,
+    };
+    let tctx = TmdbSyncCtx {
+        tmdb: &ctx.tmdb,
+        region: &ctx.region,
+        today: ctx.today,
+    };
+
+    if let Some(coll) = detail.belongs_to_collection.clone() {
+        let coll_ctx = NameContext {
+            title: coll.name.clone(),
+            original_title: coll.name.clone(),
+            collection: Some(coll.name.clone()),
+            collection_tmdbid: Some(coll.id),
+            ..Default::default()
+        };
+        let folder_name = naming::render(&ctx.naming.collection_folder, Scope::Folder, &coll_ctx)
+            .map_err(|e| fail("error", format!("合集目录模板渲染失败：{e}")))?;
+        if folder_name.trim().is_empty() {
+            return Err(fail("error", "合集目录模板渲染结果为空，请检查命名模板"));
+        }
+        let work = works::upsert_work_meta(
+            &state.pool,
+            &WorkMetaInput {
+                kind: "collection",
+                tmdb_id: coll.id,
+                title: &coll.name,
+                original_title: &coll.name,
+                year: None,
+                poster_path: coll.poster_path.as_deref().or(detail.poster_path.as_deref()),
+                overview: None,
+                folder_name: &folder_name,
+            },
+        )
+        .await?;
+        works::sync_collection_items(state, &tctx, work.id, coll.id, Some(&detail))
+            .await
+            .map_err(|e| fail("error", format!("同步合集条目失败：{e}")))?;
+        let category = if work.category.is_empty() {
+            computed_category.clone()
+        } else {
+            work.category.clone()
+        };
+        let items = works::get_items(&state.pool, work.id).await?;
+        let item: &WorkItemRow = items
+            .iter()
+            .find(|i| i.kind == "movie" && i.tmdb_id == Some(movie_id))
+            .ok_or_else(|| fail("error", "合集中未找到当前电影条目"))?;
+        if item.present {
+            return Err(fail(
+                "duplicate",
+                format!("电影《{}》已存在于合集《{}》中", detail.title, work.title),
+            ));
+        }
+        let movie_folder_ctx = NameContext {
+            title: detail.title.clone(),
+            original_title: detail.original_title.clone(),
+            year,
+            tmdbid: Some(movie_id),
+            rating: detail.vote_average,
+            collection: Some(coll.name.clone()),
+            collection_tmdbid: Some(coll.id),
+            ..Default::default()
+        };
+        let movie_folder = naming::render(
+            &ctx.naming.collection_movie_folder,
+            Scope::Folder,
+            &movie_folder_ctx,
+        )
+        .map_err(|e| fail("error", format!("合集子目录模板渲染失败：{e}")))?;
+        let file_ctx = NameContext {
+            probe: Some(probe.clone()),
+            group: parsed.group.clone(),
+            ..movie_folder_ctx
+        };
+        let final_stem = naming::render_filename(&ctx.naming.movie_file, Scope::File, &file_ctx)
+            .map_err(|e| fail("error", format!("电影文件模板渲染失败：{e}")))?;
+        if final_stem.is_empty() {
+            return Err(fail("error", "电影文件模板渲染结果为空，请检查命名模板"));
+        }
+        let final_name = format!("{final_stem}.{ext}");
+        let plan = PlacePlan {
+            work_id: work.id,
+            work_title: work.title.clone(),
+            item_ids: vec![item.id],
+            category,
+            segments: vec![work.folder_name.clone(), movie_folder],
+            final_stem,
+            final_name,
+            tmdb_type: "movie",
+            tmdb_id: movie_id,
+            season: None,
+            episode: None,
+            episode_end: None,
+            parsed: parsed_val,
+            probe: probe_val,
+        };
+        place_and_finish(state, ctx, row, file, siblings, sibling_dirs, plan).await
+    } else {
+        let movie_ctx = NameContext {
+            title: detail.title.clone(),
+            original_title: detail.original_title.clone(),
+            year,
+            tmdbid: Some(movie_id),
+            rating: detail.vote_average,
+            ..Default::default()
+        };
+        let folder_name = naming::render(&ctx.naming.movie_folder, Scope::Folder, &movie_ctx)
+            .map_err(|e| fail("error", format!("电影目录模板渲染失败：{e}")))?;
+        if folder_name.trim().is_empty() {
+            return Err(fail("error", "电影目录模板渲染结果为空，请检查命名模板"));
+        }
+        let work = works::upsert_work_meta(
+            &state.pool,
+            &WorkMetaInput {
+                kind: "movie",
+                tmdb_id: movie_id,
+                title: &detail.title,
+                original_title: &detail.original_title,
+                year,
+                poster_path: detail.poster_path.as_deref(),
+                overview: Some(&detail.overview),
+                folder_name: &folder_name,
+            },
+        )
+        .await?;
+        let item = ensure_movie_item(state, work.id, movie_id, &detail.title, rel_date, released_now).await?;
+        if item.present {
+            return Err(fail("duplicate", format!("电影《{}》的文件已存在", detail.title)));
+        }
+        let category = if work.category.is_empty() {
+            computed_category.clone()
+        } else {
+            work.category.clone()
+        };
+        let file_ctx = NameContext {
+            probe: Some(probe.clone()),
+            group: parsed.group.clone(),
+            ..movie_ctx
+        };
+        let final_stem = naming::render_filename(&ctx.naming.movie_file, Scope::File, &file_ctx)
+            .map_err(|e| fail("error", format!("电影文件模板渲染失败：{e}")))?;
+        if final_stem.is_empty() {
+            return Err(fail("error", "电影文件模板渲染结果为空，请检查命名模板"));
+        }
+        let final_name = format!("{final_stem}.{ext}");
+        let plan = PlacePlan {
+            work_id: work.id,
+            work_title: work.title.clone(),
+            item_ids: vec![item.id],
+            category,
+            segments: vec![work.folder_name.clone()],
+            final_stem,
+            final_name,
+            tmdb_type: "movie",
+            tmdb_id: movie_id,
+            season: None,
+            episode: None,
+            episode_end: None,
+            parsed: parsed_val,
+            probe: probe_val,
+        };
+        place_and_finish(state, ctx, row, file, siblings, sibling_dirs, plan).await
+    }
+}
+
+async fn ensure_movie_item(
+    state: &AppState,
+    work_id: i64,
+    tmdb_id: i64,
+    title: &str,
+    air_date: Option<NaiveDate>,
+    released: bool,
+) -> AppResult<WorkItemRow> {
+    let existing: Option<WorkItemRow> = sqlx::query_as(
+        "SELECT * FROM work_items WHERE work_id = $1 AND kind = 'movie' AND tmdb_id = $2",
+    )
+    .bind(work_id)
+    .bind(tmdb_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(it) = existing {
+        return Ok(it);
+    }
+    let item: WorkItemRow = sqlx::query_as(
+        "INSERT INTO work_items (work_id, kind, tmdb_id, title, air_date, released) \
+         VALUES ($1, 'movie', $2, $3, $4, $5) RETURNING *",
+    )
+    .bind(work_id)
+    .bind(tmdb_id)
+    .bind(title)
+    .bind(air_date)
+    .bind(released)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(item)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_tv(
+    state: &AppState,
+    ctx: &ScanContext,
+    row: &MediaFileRow,
+    file: &CloudFile,
+    siblings: &[CloudFile],
+    sibling_dirs: &[CloudFile],
+    parsed: &ParsedMedia,
+    parsed_val: Value,
+    probe: MediaProbe,
+    probe_val: Value,
+    tv_id: i64,
+    ext: String,
+) -> Result<(), ProcessFail> {
+    let detail: TvDetail = ctx
+        .tmdb
+        .tv_detail(tv_id)
+        .await
+        .map_err(|e| fail("error", format!("获取 TMDB 剧集详情失败：{e}")))?;
+    let classify_input = ClassifyInput {
+        genres: detail.genres.iter().map(|g| g.id).collect(),
+        original_language: detail.original_language.clone(),
+        production_countries: vec![],
+        origin_country: detail.origin_country.clone(),
+        keywords: keyword_tokens(&detail.keywords.results),
+    };
+    let computed_category =
+        classify::classify(&ctx.classification.tv, &classify_input).unwrap_or_default();
+    let season = parsed
+        .season
+        .ok_or_else(|| fail("parse_failed", "无法确定季号（Sxx）"))?;
+    let ep = parsed
+        .episode
+        .ok_or_else(|| fail("parse_failed", "无法确定集号（Exx）"))?;
+    let ep_end = parsed.episode_end.unwrap_or(ep).max(ep);
+    let first_air = tmdb::parse_date(&detail.first_air_date);
+    let year = first_air.map(|d| d.year());
+    let base_ctx = NameContext {
+        title: detail.name.clone(),
+        original_title: detail.original_name.clone(),
+        year,
+        tmdbid: Some(tv_id),
+        rating: detail.vote_average,
+        ..Default::default()
+    };
+    let folder_name = naming::render(&ctx.naming.tv_folder, Scope::Folder, &base_ctx)
+        .map_err(|e| fail("error", format!("剧集目录模板渲染失败：{e}")))?;
+    if folder_name.trim().is_empty() {
+        return Err(fail("error", "剧集目录模板渲染结果为空，请检查命名模板"));
+    }
+    let work = works::upsert_work_meta(
+        &state.pool,
+        &WorkMetaInput {
+            kind: "tv",
+            tmdb_id: tv_id,
+            title: &detail.name,
+            original_title: &detail.original_name,
+            year,
+            poster_path: detail.poster_path.as_deref(),
+            overview: Some(&detail.overview),
+            folder_name: &folder_name,
+        },
+    )
+    .await?;
+    let tctx = TmdbSyncCtx {
+        tmdb: &ctx.tmdb,
+        region: &ctx.region,
+        today: ctx.today,
+    };
+    works::sync_tv_items(state, &tctx, work.id, &detail)
+        .await
+        .map_err(|e| fail("error", format!("同步剧集条目失败：{e}")))?;
+    let category = if work.category.is_empty() {
+        computed_category.clone()
+    } else {
+        work.category.clone()
+    };
+    let items = works::get_items(&state.pool, work.id).await?;
+    let mut targets: Vec<&WorkItemRow> = Vec::new();
+    for e in ep..=ep_end {
+        if let Some(it) = items.iter().find(|i| {
+            i.kind == "episode" && i.season_number == Some(season) && i.episode_number == Some(e)
+        }) {
+            targets.push(it);
+        }
+    }
+    if targets.is_empty() {
+        return Err(fail(
+            "unmatched",
+            format!(
+                "TMDB 剧集《{}》中不存在 S{season:02}E{ep:02}",
+                detail.name
+            ),
+        ));
+    }
+    if let Some(it) = targets.iter().find(|i| i.present) {
+        return Err(fail(
+            "duplicate",
+            format!(
+                "《{}》S{season:02}E{:02} 的文件已存在",
+                detail.name,
+                it.episode_number.unwrap_or(0)
+            ),
+        ));
+    }
+    let primary = *targets.first().unwrap();
+    let season_ctx = NameContext {
+        season: Some(season),
+        ..base_ctx.clone()
+    };
+    let season_name = naming::render(&ctx.naming.season_folder, Scope::Folder, &season_ctx)
+        .map_err(|e| fail("error", format!("季目录模板渲染失败：{e}")))?;
+    let file_ctx = NameContext {
+        season: Some(season),
+        episode: Some(ep),
+        episode_title: Some(primary.title.clone()),
+        air_date: primary.air_date.map(|d| d.to_string()),
+        probe: Some(probe.clone()),
+        group: parsed.group.clone(),
+        ..base_ctx
+    };
+    let final_stem = naming::render_filename(&ctx.naming.episode_file, Scope::File, &file_ctx)
+        .map_err(|e| fail("error", format!("剧集文件模板渲染失败：{e}")))?;
+    if final_stem.is_empty() {
+        return Err(fail("error", "剧集文件模板渲染结果为空，请检查命名模板"));
+    }
+    let final_name = format!("{final_stem}.{ext}");
+    let plan = PlacePlan {
+        work_id: work.id,
+        work_title: work.title.clone(),
+        item_ids: targets.iter().map(|t| t.id).collect(),
+        category,
+        segments: vec![work.folder_name.clone(), season_name],
+        final_stem,
+        final_name,
+        tmdb_type: "tv",
+        tmdb_id: tv_id,
+        season: Some(season),
+        episode: Some(ep),
+        episode_end: if ep_end > ep { Some(ep_end) } else { None },
+        parsed: parsed_val,
+        probe: probe_val,
+    };
+    place_and_finish(state, ctx, row, file, siblings, sibling_dirs, plan).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn place_and_finish(
+    state: &AppState,
+    ctx: &ScanContext,
+    row: &MediaFileRow,
+    file: &CloudFile,
+    siblings: &[CloudFile],
+    sibling_dirs: &[CloudFile],
+    plan: PlacePlan,
+) -> Result<(), ProcessFail> {
+    let media_id = row.id;
+    // Mark items present tentatively so completeness can be evaluated.
+    sqlx::query(
+        "UPDATE work_items SET present = true, media_file_id = $1, updated_at = now() WHERE id = ANY($2)",
+    )
+    .bind(media_id)
+    .bind(&plan.item_ids)
+    .execute(&state.pool)
+    .await?;
+
+    let placement: AppResult<()> = async {
+        let work = works::get_work(&state.pool, plan.work_id).await?;
+        let stats = works::evaluate_work(&state.pool, plan.work_id).await?;
+        let desired = if stats.complete {
+            FlowDir::Staging
+        } else {
+            FlowDir::Incomplete
+        };
+        let desired_status = works::status_for_dir(desired);
+        let dst_dir = ctx.dirs.require_flow(desired)?;
+        let category = plan.category.clone();
+
+        // 目标分类目录（分类为空时就是流转目录本身）
+        let container_id = mover::ensure_category_parent(&state.guangya, &dst_dir.id, &category)
+            .await
+            .map_err(|e| AppError::upstream(format!("准备分类目录失败：{e}")))?;
+
+        let mut folder_id = work.folder_id.clone().filter(|s| !s.is_empty());
+
+        // 作品所在流转目录/分类目录变化时，先把作品目录整体移动过去（如 incomplete → staging、或首次启用分类）
+        if work.status != desired_status || work.category != category {
+            if let Some(fid) = folder_id.clone() {
+                let moved = mover::move_folder_merge(&state.guangya, &fid, &work.folder_name, &container_id)
+                    .await
+                    .map_err(|e| AppError::upstream(format!("移动作品目录失败：{e}")))?;
+                folder_id = Some(moved);
+            }
+        }
+        let ensured = mover::ensure_folder_path(&state.guangya, &container_id, &plan.segments)
+            .await
+            .map_err(|e| AppError::upstream(format!("准备目标目录失败：{e}")))?;
+        let leaf_id = ensured.leaf_id.clone();
+        folder_id = Some(ensured.top_id.clone());
+
+        // Move + rename the video
+        state
+            .guangya
+            .move_files(&[file.file_id.clone()], &leaf_id)
+            .await
+            .map_err(|e| AppError::upstream(format!("移动视频文件失败：{e}")))?;
+        state
+            .guangya
+            .rename(&file.file_id, &plan.final_name)
+            .await
+            .map_err(|e| AppError::upstream(format!("重命名视频文件失败：{e}")))?;
+
+        let mut target_segments: Vec<String> = Vec::with_capacity(plan.segments.len() + 1);
+        if !category.is_empty() {
+            target_segments.push(category.clone());
+        }
+        target_segments.extend(plan.segments.iter().cloned());
+        let target_dir = target_segments.join("/");
+        sqlx::query(
+            "UPDATE media_files SET status = $1, parent_id = $2, name = $3, renamed_name = $4, target_dir = $5, \
+             work_id = $6, work_item_id = $7, tmdb_type = $8, tmdb_id = $9, season_number = $10, episode_number = $11, \
+             episode_end = $12, failure_code = NULL, failure_reason = NULL, updated_at = now() WHERE id = $13",
+        )
+        .bind(desired_status)
+        .bind(&leaf_id)
+        .bind(&plan.final_name)
+        .bind(&plan.final_name)
+        .bind(&target_dir)
+        .bind(plan.work_id)
+        .bind(plan.item_ids[0])
+        .bind(plan.tmdb_type)
+        .bind(plan.tmdb_id)
+        .bind(plan.season)
+        .bind(plan.episode)
+        .bind(plan.episode_end)
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+
+        sqlx::query(
+            "UPDATE works SET status = $1, folder_id = $2, folder_name = $3, category = $4, updated_at = now() WHERE id = $5",
+        )
+        .bind(desired_status)
+        .bind(folder_id.as_deref())
+        .bind(&plan.segments[0])
+        .bind(&category)
+        .bind(plan.work_id)
+        .execute(&state.pool)
+        .await?;
+
+        log_activity(
+            state,
+            "info",
+            "classify",
+            &format!(
+                "《{}》分类：{}",
+                work.title,
+                if category.is_empty() { "未分类" } else { category.as_str() }
+            ),
+            Some(json!({ "workId": work.id, "category": category })),
+        )
+        .await;
+
+        // Companions (same-stem subtitles / audio / fonts) — best effort, failures are logged.
+        let video_stem = subtitle::stem_of(&file.file_name);
+        let mut companion_plans: Vec<(String, String, CompanionRole, Option<String>, String)> = Vec::new();
+        for sib in siblings {
+            if sib.file_id == file.file_id || sib.is_dir {
+                continue;
+            }
+            if let Some(info) = subtitle::classify_companion(&sib.file_name, video_stem) {
+                let cext = subtitle::ext_of(&sib.file_name);
+                let target_name = match info.role {
+                    CompanionRole::Font => format!("{}.{}", plan.final_stem, cext),
+                    _ => match &info.lang_tags {
+                        Some(lang) => format!("{}.{}.{}", plan.final_stem, lang, cext),
+                        None => format!("{}.{}", plan.final_stem, cext),
+                    },
+                };
+                companion_plans.push((sib.file_id.clone(), sib.file_name.clone(), info.role, info.lang_tags, target_name));
+            }
+        }
+        for (cfid, orig, role, lang, target) in &companion_plans {
+            let moved = async {
+                state.guangya.move_files(&[cfid.clone()], &leaf_id).await?;
+                state.guangya.rename(cfid, target).await?;
+                Ok::<(), AppError>(())
+            }
+            .await;
+            let ok = moved.is_ok();
+            if let Err(e) = &moved {
+                tracing::warn!("companion {} handling failed: {e}", orig);
+            }
+            let _ = sqlx::query(
+                "INSERT INTO companion_files (media_file_id, cloud_file_id, parent_id, original_name, role, lang_tags, target_name, moved) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(media_id)
+            .bind(cfid)
+            .bind(&leaf_id)
+            .bind(orig)
+            .bind(role.as_str())
+            .bind(lang.as_deref().unwrap_or(""))
+            .bind(target)
+            .bind(ok)
+            .execute(&state.pool)
+            .await;
+        }
+
+        // Sibling Fonts/ directory fonts move to <leaf>/Fonts/<original name>
+        if let Some(fdir) = sibling_dirs
+            .iter()
+            .find(|d| d.is_dir && subtitle::is_fonts_dir(&d.file_name))
+        {
+            if let Ok(files) = state.guangya.list_all(&fdir.file_id).await {
+                let font_files: Vec<CloudFile> = files.into_iter().filter(|f| !f.is_dir).collect();
+                if !font_files.is_empty() {
+                    if let Ok(fonts_dir) = mover::ensure_folder_path(
+                        &state.guangya,
+                        &leaf_id,
+                        &["Fonts".to_string()],
+                    )
+                    .await
+                    {
+                        for f in &font_files {
+                            let ok = state
+                                .guangya
+                                .move_files(&[f.file_id.clone()], &fonts_dir.leaf_id)
+                                .await
+                                .is_ok();
+                            let _ = sqlx::query(
+                                "INSERT INTO companion_files (media_file_id, cloud_file_id, parent_id, original_name, role, lang_tags, target_name, moved) \
+                                 VALUES ($1, $2, $3, $4, 'font', '', $5, $6)",
+                            )
+                            .bind(media_id)
+                            .bind(&f.file_id)
+                            .bind(&fonts_dir.leaf_id)
+                            .bind(&f.file_name)
+                            .bind(format!("Fonts/{}", f.file_name))
+                            .bind(ok)
+                            .execute(&state.pool)
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = works::cleanup_flow_dirs(state).await;
+        Ok(())
+    }
+    .await;
+
+    match placement {
+        Ok(()) => {
+            works::emit_work(state, plan.work_id).await;
+            let status = works::evaluate_work(&state.pool, plan.work_id)
+                .await
+                .map(|s| if s.complete { "staged" } else { "incomplete" })
+                .unwrap_or("incomplete");
+            log_activity(
+                state,
+                "info",
+                "place",
+                &format!(
+                    "《{}》{} → {}/{}",
+                    plan.work_title,
+                    row.name,
+                    if status == "staged" { "中转站" } else { "不完整目录" },
+                    plan.segments.join("/")
+                ),
+                Some(json!({
+                    "mediaId": media_id,
+                    "workId": plan.work_id,
+                    "targetDir": plan.segments.join("/"),
+                    "targetName": plan.final_name,
+                })),
+            )
+            .await;
+            Ok(())
+        }
+        Err(e) => {
+            // Rollback tentative presence
+            let _ = sqlx::query(
+                "UPDATE work_items SET present = false, media_file_id = NULL, updated_at = now() WHERE media_file_id = $1",
+            )
+            .bind(media_id)
+            .execute(&state.pool)
+            .await;
+            let present_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE work_id = $1 AND present = true")
+                    .bind(plan.work_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or(0);
+            if present_count == 0 {
+                let _ = sqlx::query("DELETE FROM works WHERE id = $1 AND status <> 'library'")
+                    .bind(plan.work_id)
+                    .execute(&state.pool)
+                    .await;
+            }
+            Err(ProcessFail {
+                code: "transfer_failed",
+                reason: e.to_string(),
+                candidates: None,
+            })
+        }
+    }
+}
+
+async fn fail_media_file(
+    state: &AppState,
+    media_id: i64,
+    file: &CloudFile,
+    code: &str,
+    reason: &str,
+    candidates: Option<Vec<Candidate>>,
+    siblings: &[CloudFile],
+) -> AppResult<()> {
+    let dirs = settings::load_directories(&state.pool).await?;
+    let sub = match code {
+        "probe_failed" => "probe_failed",
+        "unmatched" | "parse_failed" => "unmatched",
+        "duplicate" => "duplicate",
+        "transfer_failed" => "transfer_failed",
+        _ => "error",
+    };
+    let mut new_parent: Option<String> = None;
+    if let Some(failed) = dirs.get(FlowDir::Failed) {
+        let moved = async {
+            let ensured = mover::ensure_folder_path(&state.guangya, &failed.id, &[sub.to_string()]).await?;
+            let mut ids = vec![file.file_id.clone()];
+            let video_stem = subtitle::stem_of(&file.file_name);
+            for s in siblings {
+                if s.file_id != file.file_id
+                    && !s.is_dir
+                    && subtitle::classify_companion(&s.file_name, video_stem).is_some()
+                {
+                    ids.push(s.file_id.clone());
+                }
+            }
+            state.guangya.move_files(&ids, &ensured.leaf_id).await?;
+            Ok::<String, AppError>(ensured.leaf_id)
+        }
+        .await;
+        match moved {
+            Ok(lid) => new_parent = Some(lid),
+            Err(e) => tracing::warn!("move failed file to failed dir failed: {e}"),
+        }
+    }
+    let candidates_val = candidates.and_then(|c| serde_json::to_value(c).ok());
+    if let Some(np) = &new_parent {
+        sqlx::query(
+            "UPDATE media_files SET status = 'failed', failure_code = $1, failure_reason = $2, \
+             candidates = COALESCE($3, candidates), parent_id = $4, work_id = NULL, work_item_id = NULL, updated_at = now() WHERE id = $5",
+        )
+        .bind(code)
+        .bind(reason)
+        .bind(&candidates_val)
+        .bind(np)
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE media_files SET status = 'failed', failure_code = $1, failure_reason = $2, \
+             candidates = COALESCE($3, candidates), work_id = NULL, work_item_id = NULL, updated_at = now() WHERE id = $4",
+        )
+        .bind(code)
+        .bind(reason)
+        .bind(&candidates_val)
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+    }
+    log_activity(
+        state,
+        "warn",
+        "failed",
+        &format!("{} 处理失败（{code}）：{reason}", file.file_name),
+        Some(json!({ "mediaId": media_id, "code": code })),
+    )
+    .await;
+    Ok(())
+}
+
+/// Manual re-match (forced TMDB entity) or plain retry of a media file.
+/// Works for failed files as well as already placed files (incomplete / staged / library):
+/// the file is detached from its old work (old work is deleted when it has no files left, its
+/// empty cloud folders are cleaned up later), then re-processed with the forced TMDB entity.
+/// For `tv`, season and episode are resolved from arguments first, then from the filename parse.
+pub async fn rematch_media(
+    state: &AppState,
+    media_id: i64,
+    forced: bool,
+    tmdb_type: Option<&str>,
+    tmdb_id: Option<i64>,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> AppResult<MediaFileRow> {
+    let row = get_media(state, media_id).await?;
+    let ctx = ScanContext::load(state).await?;
+    for f in FlowDir::ALL {
+        ctx.dirs.require_flow(f)?;
+    }
+
+    if forced {
+        let ty = tmdb_type.unwrap_or("");
+        let id = tmdb_id.unwrap_or(0);
+        if (ty != "movie" && ty != "tv") || id <= 0 {
+            return Err(AppError::bad("请提供有效的 tmdbType（movie/tv）与 tmdbId"));
+        }
+        let (eff_season, eff_episode) = if ty == "tv" {
+            let parsed_existing: Option<ParsedMedia> = row
+                .parsed
+                .clone()
+                .and_then(|v| serde_json::from_value(v).ok());
+            let s = season.or(parsed_existing.as_ref().and_then(|p| p.season));
+            let e = episode.or(parsed_existing.as_ref().and_then(|p| p.episode));
+            match (s, e) {
+                (Some(s), Some(e)) if s >= 0 && e >= 0 => (Some(s), Some(e)),
+                _ => return Err(AppError::bad("剧集重匹配必须指定季（season）和集（episode）")),
+            }
+        } else {
+            (None, None)
+        };
+
+        // Validate the TMDB entity before detaching the file from its current work.
+        if ty == "movie" {
+            ctx.tmdb
+                .movie_detail(id)
+                .await
+                .map_err(|e| AppError::bad(format!("无法获取 TMDB 电影 {id}：{e}")))?;
+        } else {
+            ctx.tmdb
+                .tv_detail(id)
+                .await
+                .map_err(|e| AppError::bad(format!("无法获取 TMDB 剧集 {id}：{e}")))?;
+        }
+
+        detach_from_work(state, &row).await?;
+
+        sqlx::query(
+            "UPDATE media_files SET forced = true, tmdb_type = $1, tmdb_id = $2, season_number = $3, episode_number = $4, \
+             episode_end = NULL, status = 'pending', failure_code = NULL, failure_reason = NULL, \
+             work_id = NULL, work_item_id = NULL, updated_at = now() WHERE id = $5",
+        )
+        .bind(ty)
+        .bind(id)
+        .bind(eff_season)
+        .bind(eff_episode)
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+    } else {
+        // Retry keeps the previous forced choice (if any); plain failed files stay non-forced and get re-searched.
+        detach_from_work(state, &row).await?;
+        sqlx::query(
+            "UPDATE media_files SET status = 'pending', failure_code = NULL, failure_reason = NULL, updated_at = now() WHERE id = $1",
+        )
+        .bind(media_id)
+        .execute(&state.pool)
+        .await?;
+    }
+
+    let row = get_media(state, media_id).await?;
+    let cloud_file = CloudFile {
+        file_id: row.cloud_file_id.clone(),
+        parent_id: row.parent_id.clone(),
+        file_name: row.name.clone(),
+        file_size: row.size,
+        gcid: String::new(),
+        res_type: 1,
+        is_dir: false,
+        ctime: 0,
+        utime: 0,
+    };
+    let children = state
+        .guangya
+        .list_all(&row.parent_id)
+        .await
+        .map_err(|e| AppError::upstream(format!("读取文件所在目录失败：{e}")))?;
+    let siblings: Vec<CloudFile> = children.iter().filter(|c| !c.is_dir).cloned().collect();
+    let sib_dirs: Vec<CloudFile> = children.into_iter().filter(|c| c.is_dir).collect();
+    let _ = process_media_file(state, &ctx, media_id, &cloud_file, &siblings, &sib_dirs, "").await?;
+    get_media(state, media_id).await
+}
+
+/// 「全部重试」任务进度（供 Failed 页轮询）。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryBatchProgress {
+    pub running: bool,
+    pub total: i64,
+    pub processed: i64,
+    pub succeeded: i64,
+    pub failed: i64,
+    pub current: String,
+    pub started_at: String,
+    pub finished_at: String,
+}
+
+/// 失败项「全部重试」后台任务状态（单实例内存态，同一时刻只允许一个任务）。
+#[derive(Default)]
+pub struct RetryBatchState {
+    inner: tokio::sync::Mutex<RetryBatchProgress>,
+}
+
+impl RetryBatchState {
+    pub async fn snapshot(&self) -> RetryBatchProgress {
+        self.inner.lock().await.clone()
+    }
+}
+
+/// 启动「全部重试」：对当前 status='failed' 的全部媒体文件逐个重试（后台执行，进度可轮询）。
+/// 重试逻辑与单条「重试」一致（保留之前的强制匹配选择，否则重新解析并搜索 TMDB）。
+pub async fn start_retry_all_failed(state: AppState) -> AppResult<RetryBatchProgress> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM media_files WHERE status = 'failed' ORDER BY updated_at DESC, id DESC",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    if ids.is_empty() {
+        return Err(AppError::bad("当前没有失败项"));
+    }
+    let mut guard = state.retry_batch.inner.lock().await;
+    if guard.running {
+        return Err(AppError::conflict("全部重试任务正在进行中，请稍候"));
+    }
+    *guard = RetryBatchProgress {
+        running: true,
+        total: ids.len() as i64,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        current: String::new(),
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: String::new(),
+    };
+    let snapshot = guard.clone();
+    drop(guard);
+    tokio::spawn(async move {
+        run_retry_all_failed(state, ids).await;
+    });
+    Ok(snapshot)
+}
+
+async fn run_retry_all_failed(state: AppState, ids: Vec<i64>) {
+    let mut processed: i64 = 0;
+    let mut succeeded: i64 = 0;
+    let mut failed: i64 = 0;
+    for id in ids {
+        let name: String = sqlx::query_scalar::<_, String>("SELECT name FROM media_files WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !name.is_empty() {
+            state.retry_batch.inner.lock().await.current = name;
+        }
+        let status: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM media_files WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+        match status.as_deref() {
+            Some("failed") => {
+                match rematch_media(&state, id, false, None, None, None, None).await {
+                    Ok(row)
+                        if row.status != "failed"
+                            && row.status != "pending"
+                            && row.status != "probing" =>
+                    {
+                        succeeded += 1;
+                    }
+                    Ok(_) => {
+                        failed += 1;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        // rematch_media 先把状态置为 pending 后再处理；出错时兜底标回 failed，避免条目滞留 pending
+                        let reason = format!("重试异常：{e}");
+                        let _ = sqlx::query(
+                            "UPDATE media_files SET status = 'failed', failure_code = COALESCE(failure_code, 'error'), \
+                             failure_reason = $1, updated_at = now() WHERE id = $2 AND status IN ('pending', 'probing')",
+                        )
+                        .bind(&reason)
+                        .bind(id)
+                        .execute(&state.pool)
+                        .await;
+                    }
+                }
+            }
+            None => {
+                // 记录已被删除，跳过
+            }
+            Some(_) => {
+                // 运行期间已被单条重试/手动匹配处理（不再是 failed），跳过避免重复处理
+            }
+        }
+        processed += 1;
+        let mut g = state.retry_batch.inner.lock().await;
+        g.processed = processed;
+        g.succeeded = succeeded;
+        g.failed = failed;
+        g.current.clear();
+    }
+    let msg = format!("全部重试完成：成功 {succeeded}，仍失败 {failed}");
+    {
+        let mut g = state.retry_batch.inner.lock().await;
+        g.running = false;
+        g.processed = processed;
+        g.succeeded = succeeded;
+        g.failed = failed;
+        g.current.clear();
+        g.finished_at = Utc::now().to_rfc3339();
+    }
+    let level = if failed > 0 { "warn" } else { "info" };
+    log_activity(
+        &state,
+        level,
+        "retry",
+        &msg,
+        Some(json!({ "total": processed, "succeeded": succeeded, "failed": failed })),
+    )
+    .await;
+    publish(
+        &state,
+        "retry_batch",
+        json!({
+            "running": false,
+            "total": processed,
+            "succeeded": succeeded,
+            "failed": failed,
+        }),
+    )
+    .await;
+}
+
+/// Detaches a media file from its work before re-matching: releases the work item, deletes the work
+/// when no other files remain, and clears the previous companion records (rebuilt on re-placement).
+async fn detach_from_work(state: &AppState, row: &MediaFileRow) -> AppResult<()> {
+    if let Some(old_work_id) = row.work_id {
+        if works::get_work(&state.pool, old_work_id).await.is_ok() {
+            sqlx::query(
+                "UPDATE work_items SET present = false, media_file_id = NULL, updated_at = now() WHERE media_file_id = $1",
+            )
+            .bind(row.id)
+            .execute(&state.pool)
+            .await?;
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM work_items WHERE work_id = $1 AND present = true",
+            )
+            .bind(old_work_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
+            if remaining == 0 {
+                sqlx::query("DELETE FROM works WHERE id = $1")
+                    .bind(old_work_id)
+                    .execute(&state.pool)
+                    .await?;
+                tracing::info!("work {old_work_id} removed after its last file was detached for re-match");
+            } else {
+                let _ = works::sync_work_location(state, old_work_id).await;
+                works::emit_work(state, old_work_id).await;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM companion_files WHERE media_file_id = $1")
+        .bind(row.id)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+/// Used by the scheduled job: sync all non-library works.
+pub async fn refresh_all(state: &AppState) -> AppResult<(usize, usize)> {
+    works::refresh_all_incomplete(state).await
+}
+
+pub fn _unused_sync_marker(_: SyncSummary) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_titles_resolve_english_filename_to_localized_tv() {
+        let queries = vec!["GIRLS BAND CRY".to_string()];
+        // 仅有 zh-CN 本地化标题 + 日文原名时得 0 分（修复前无法匹配的原因）
+        let base = score_title(&queries, "少女乐队的呐喊", "ガールズバンドクライ");
+        assert_eq!(base, 0.0);
+        // 加入 TMDB alternative_titles / translations 中的英文名后可以匹配
+        let aliases = vec![
+            "哭泣少女乐队".to_string(),
+            "Girls Band Cry".to_string(),
+            "GIRLS BAND CRY".to_string(),
+        ];
+        let score = score_candidate_title(&queries, "少女乐队的呐喊", "ガールズバンドクライ", &aliases);
+        assert_eq!(score, 1.0);
+    }
+
+    #[test]
+    fn alias_score_keeps_primary_title_match() {
+        let queries = vec!["Breaking Bad".to_string()];
+        let aliases = vec!["绝命毒师".to_string()];
+        assert_eq!(
+            score_candidate_title(&queries, "Breaking Bad", "Breaking Bad", &aliases),
+            1.0
+        );
+    }
+}

@@ -1,0 +1,12 @@
+.tmp/
+backend/target/
+backend/data/
+frontend/node_modules/
+frontend/dist/
+.env
+*.log
+data/
+.workbuddy/
+fonts/*
+!fonts/.gitkeep
+.DS_Store

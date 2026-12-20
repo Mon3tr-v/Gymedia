@@ -1,0 +1,71 @@
+services:
+  db:
+    image: postgres:18-alpine
+    container_name: gymedia-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gymedia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gymedia}
+      POSTGRES_DB: ${POSTGRES_DB:-gymedia}
+      TZ: Asia/Shanghai
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gymedia} -d ${POSTGRES_DB:-gymedia}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    container_name: gymedia-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gymedia-app
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-gymedia}:${POSTGRES_PASSWORD:-gymedia}@db:5432/${POSTGRES_DB:-gymedia}
+      REDIS_URL: redis://redis:6379
+      APP_SECRET: ${APP_SECRET:?请在 .env 中设置 APP_SECRET}
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
+      BIND_ADDR: 0.0.0.0:8080
+      EMBY_PROXY_BIND: 0.0.0.0:8099
+      RUST_LOG: info,sqlx=warn,hyper=warn,reqwest=warn
+      TZ: Asia/Shanghai
+    volumes:
+      # 本地数据目录：STRM 文件与同步的字幕等生成在 ./data/strm 下
+      - ./data:/data
+      # 本地字体目录：宿主机字体目录只读映射到容器 /fonts（供 ASS 字幕内嵌字体使用）
+      - ${FONT_DIR:-./fonts}:/fonts:ro
+    ports:
+      # 显式绑定 IPv4，避免部分 Windows/Docker Desktop 环境下 localhost 解析到 ::1 时卡住
+      - "0.0.0.0:${APP_PORT:-3000}:80"
+      # 内置 Emby 反代端口（客户端连接此端口实现 302 直链播放）
+      - "0.0.0.0:${EMBY_PROXY_PORT:-8099}:8099"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  pgdata:
+  redisdata:

@@ -1,0 +1,15 @@
+.git
+.tmp
+.workbuddy
+docs
+backend/target
+backend/data
+frontend/node_modules
+frontend/dist
+.env
+*.log
+data
+frontend/.env
+.github
+fonts
+README.md
