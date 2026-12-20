@@ -87,10 +87,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Create and push manifest list
+        working-directory: /tmp/digests
         run: |
           docker buildx imagetools create \
             -t "${IMAGE}:latest" \
-            $(printf "${IMAGE}@sha256:%s " /tmp/digests/*)
+            $(printf "${IMAGE}@sha256:%s " *)
 
       - name: Inspect image
         run: docker buildx imagetools inspect "${IMAGE}:latest"
