@@ -10,6 +10,7 @@
 //! 仅在 STRM 同步本地副本上修改字幕，不回写云盘；播放器是否支持 ASS 内嵌字体取决于客户端。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use allsorts::binary::read::ReadScope;
@@ -333,74 +334,40 @@ impl FontLibrary {
                 .filter(|(_, a)| matches!(a.kind, AssetKind::Local(_)))
                 .map(|(i, _)| i)
                 .collect();
-            let mut to_parse: Vec<(usize, f32)> = Vec::new();
             for &idx in &local_indices {
-                if let Some(metas) = self.metas.get(&idx).cloned() {
-                    if let Some(found) = Self::match_local_metas(
-                        &metas,
-                        &req_compact,
-                        req_weight,
-                        bold,
-                        italic,
-                        &path_of_local(&self.assets[idx]),
-                    ) {
-                        if best
-                            .as_ref()
-                            .map(|(s, _, _)| found.0 > *s)
-                            .unwrap_or(true)
-                        {
-                            best = Some(found);
-                        }
-                    }
+                let path = match &self.assets[idx].kind {
+                    AssetKind::Local(p) => p.clone(),
+                    _ => continue,
+                };
+                let metas = if let Some(m) = self.metas.get(&idx).cloned() {
+                    m
                 } else {
-                    let stem = self.assets[idx]
-                        .file_name
-                        .rsplit_once('.')
-                        .map(|(s, _)| s)
-                        .unwrap_or(&self.assets[idx].file_name);
-                    let sim = bigram_dice(&req_compact, &compact_font_name(stem));
-                    to_parse.push((idx, sim));
-                }
-            }
-            if best.as_ref().map(|(_, hit, _)| !*hit).unwrap_or(true) {
-                if local_indices.len() <= 32 {
-                    // 小字体目录直接检查全部未解析的本地字体
-                } else {
-                    to_parse.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    to_parse.retain(|(_, sim)| *sim >= 0.25);
-                    to_parse.truncate(12);
-                }
-                for (idx, _) in to_parse {
-                    let path = match &self.assets[idx].kind {
-                        AssetKind::Local(p) => p.clone(),
-                        _ => continue,
-                    };
-                    let metas = match parse_face_metas(&path) {
+                    match parse_face_metas(&path) {
                         Ok(m) => {
                             self.metas.insert(idx, m.clone());
                             m
                         }
                         Err(_) => continue,
-                    };
-                    if let Some(found) = Self::match_local_metas(
-                        &metas,
-                        &req_compact,
-                        req_weight,
-                        bold,
-                        italic,
-                        &path,
-                    ) {
-                        if best
-                            .as_ref()
-                            .map(|(s, _, _)| found.0 > *s)
-                            .unwrap_or(true)
-                        {
-                            best = Some(found);
-                        }
-                        if let Some((score, hit, _)) = &best {
-                            if *score >= 130 && *hit {
-                                break;
-                            }
+                    }
+                };
+                if let Some(found) = Self::match_local_metas(
+                    &metas,
+                    &req_compact,
+                    req_weight,
+                    bold,
+                    italic,
+                    &path,
+                ) {
+                    if best
+                        .as_ref()
+                        .map(|(s, _, _)| found.0 > *s)
+                        .unwrap_or(true)
+                    {
+                        best = Some(found);
+                    }
+                    if let Some((score, hit, _)) = &best {
+                        if *score >= 130 && *hit {
+                            break;
                         }
                     }
                 }
@@ -455,13 +422,6 @@ impl FontLibrary {
     }
 }
 
-fn path_of_local(asset: &FontAsset) -> PathBuf {
-    match &asset.kind {
-        AssetKind::Local(p) => p.clone(),
-        AssetKind::Cloud(_) => PathBuf::new(),
-    }
-}
-
 fn score_face(
     meta: &FaceMeta,
     req_compact: &str,
@@ -485,33 +445,6 @@ fn score_face(
         + (if weight_hit { 10 } else { 0 })
         + (20 - (dist / 25).min(20));
     (score, name_hit)
-}
-
-fn bigram_dice(a: &str, b: &str) -> f32 {
-    if a == b {
-        return 1.0;
-    }
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    if ac.len() < 2 || bc.len() < 2 {
-        return 0.0;
-    }
-    let mut map: HashMap<(char, char), i32> = HashMap::new();
-    for w in ac.windows(2) {
-        *map.entry((w[0], w[1])).or_insert(0) += 1;
-    }
-    let mut inter = 0i32;
-    for w in bc.windows(2) {
-        let key = (w[0], w[1]);
-        if let Some(c) = map.get_mut(&key) {
-            if *c > 0 {
-                *c -= 1;
-                inter += 1;
-            }
-        }
-    }
-    let total = (ac.len() - 1 + bc.len() - 1) as f32;
-    (2.0 * inter as f32) / total
 }
 
 enum ResolveError {
@@ -573,7 +506,159 @@ fn md5_like(s: &str) -> u64 {
 
 // ---------- Font metadata / subsetting ----------
 
-fn parse_face_metas(path: &Path) -> Result<Vec<FaceMeta>, String> {
+fn build_face_meta(name_data: &[u8], os2: &[u8], head: &[u8]) -> FaceMeta {
+    let names = parse_name_table(name_data);
+    let weight = if os2.len() >= 6 {
+        u16::from_be_bytes([os2[4], os2[5]]).clamp(1, 1000)
+    } else {
+        400
+    };
+    let fs_type = if os2.len() >= 10 {
+        u16::from_be_bytes([os2[8], os2[9]])
+    } else {
+        0
+    };
+    let fs_selection = if os2.len() >= 64 {
+        u16::from_be_bytes([os2[62], os2[63]])
+    } else {
+        0
+    };
+    let mac_style = if head.len() >= 46 {
+        u16::from_be_bytes([head[44], head[45]])
+    } else {
+        0
+    };
+    let italic = fs_selection & 0x0001 != 0
+        || mac_style & 0x0002 != 0
+        || names.iter().any(|n| {
+            let l = n.to_lowercase();
+            l.contains("italic") || l.contains("oblique")
+        });
+    FaceMeta {
+        names,
+        weight,
+        italic,
+        fs_type,
+    }
+}
+
+fn read_table_at(
+    file: &mut std::fs::File,
+    offset: u64,
+    length: u64,
+    file_len: u64,
+    max_len: u64,
+) -> Result<Vec<u8>, ()> {
+    if length > max_len
+        || offset
+            .checked_add(length)
+            .map(|e| e > file_len)
+            .unwrap_or(true)
+    {
+        return Err(());
+    }
+    let mut buf = vec![0u8; length as usize];
+    file.seek(SeekFrom::Start(offset)).map_err(|_| ())?;
+    file.read_exact(&mut buf).map_err(|_| ())?;
+    Ok(buf)
+}
+
+/// 仅随机读取 SFNT/TTC 的 name、OS/2、head 表构建元数据，避免大字体文件（几十 MB）整文件读入。
+/// 非 SFNT/TTC（WOFF/WOFF2）返回 Ok(None)，由调用方回退到 allsorts 整文件解析。
+fn parse_face_metas_sfnt(path: &Path) -> Result<Option<Vec<FaceMeta>>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("读取字体失败：{e}"))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut head12 = [0u8; 12];
+    if file_len < 12 || file.read_exact(&mut head12).is_err() {
+        return Ok(None);
+    }
+    let mut face_offsets: Vec<u64> = Vec::new();
+    if &head12[0..4] == b"ttcf" {
+        let num_fonts = u32::from_be_bytes([head12[8], head12[9], head12[10], head12[11]]) as usize;
+        if num_fonts == 0 || num_fonts > 1024 {
+            return Ok(None);
+        }
+        if file.seek(SeekFrom::Start(12)).is_err() {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; num_fonts * 4];
+        if file.read_exact(&mut buf).is_err() {
+            return Ok(None);
+        }
+        for i in 0..num_fonts {
+            let off = u32::from_be_bytes([
+                buf[i * 4],
+                buf[i * 4 + 1],
+                buf[i * 4 + 2],
+                buf[i * 4 + 3],
+            ]) as u64;
+            if off.checked_add(12).map(|e| e > file_len).unwrap_or(true) {
+                return Ok(None);
+            }
+            face_offsets.push(off);
+        }
+    } else {
+        let magic = &head12[0..4];
+        if magic != [0, 1, 0, 0] && magic != b"OTTO" && magic != b"true" && magic != b"typ1" {
+            return Ok(None);
+        }
+        face_offsets.push(0);
+    }
+
+    let mut metas = Vec::with_capacity(face_offsets.len());
+    for base in face_offsets {
+        if file.seek(SeekFrom::Start(base)).is_err() {
+            return Ok(None);
+        }
+        let mut header = [0u8; 12];
+        if file.read_exact(&mut header).is_err() {
+            return Ok(None);
+        }
+        let num_tables = usize::from(u16::from_be_bytes([header[4], header[5]]));
+        if num_tables == 0 || num_tables > 4096 {
+            return Ok(None);
+        }
+        let mut records = vec![0u8; num_tables * 16];
+        if file.read_exact(&mut records).is_err() {
+            return Ok(None);
+        }
+        let mut name_rec: Option<(u64, u64)> = None;
+        let mut os2_rec: Option<(u64, u64)> = None;
+        let mut head_rec: Option<(u64, u64)> = None;
+        for i in 0..num_tables {
+            let rec = &records[i * 16..(i + 1) * 16];
+            let offset = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as u64;
+            let length = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as u64;
+            match &rec[0..4] {
+                b"name" => name_rec = Some((offset, length)),
+                b"OS/2" => os2_rec = Some((offset, length)),
+                b"head" => head_rec = Some((offset, length)),
+                _ => {}
+            }
+        }
+        let Some((no, nl)) = name_rec else {
+            return Ok(None);
+        };
+        let name_data = match read_table_at(&mut file, no, nl, file_len, 8 * 1024 * 1024) {
+            Ok(d) => d,
+            Err(_) => return Ok(None),
+        };
+        let os2 = os2_rec
+            .and_then(|(o, l)| read_table_at(&mut file, o, l, file_len, 1024).ok())
+            .unwrap_or_default();
+        let head = head_rec
+            .and_then(|(o, l)| read_table_at(&mut file, o, l, file_len, 256).ok())
+            .unwrap_or_default();
+        metas.push(build_face_meta(&name_data, &os2, &head));
+    }
+    if metas.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(metas))
+    }
+}
+
+fn parse_face_metas_whole(path: &Path) -> Result<Vec<FaceMeta>, String> {
     let data = std::fs::read(path).map_err(|e| format!("读取字体失败：{e}"))?;
     let scope = ReadScope::new(&data);
     let font_data = scope
@@ -595,46 +680,21 @@ fn parse_face_metas(path: &Path) -> Result<Vec<FaceMeta>, String> {
         let name_data = provider
             .read_table_data(tag::NAME)
             .map_err(|e| format!("读取 name 表失败：{e}"))?;
-        let names = parse_name_table(&name_data);
         let os2 = provider.read_table_data(tag::OS_2).unwrap_or_default();
         let head = provider.read_table_data(tag::HEAD).unwrap_or_default();
-        let weight = if os2.len() >= 6 {
-            u16::from_be_bytes([os2[4], os2[5]]).clamp(1, 1000)
-        } else {
-            400
-        };
-        let fs_type = if os2.len() >= 10 {
-            u16::from_be_bytes([os2[8], os2[9]])
-        } else {
-            0
-        };
-        let fs_selection = if os2.len() >= 64 {
-            u16::from_be_bytes([os2[62], os2[63]])
-        } else {
-            0
-        };
-        let mac_style = if head.len() >= 46 {
-            u16::from_be_bytes([head[44], head[45]])
-        } else {
-            0
-        };
-        let italic = fs_selection & 0x0001 != 0
-            || mac_style & 0x0002 != 0
-            || names.iter().any(|n| {
-                let l = n.to_lowercase();
-                l.contains("italic") || l.contains("oblique")
-            });
-        metas.push(FaceMeta {
-            names,
-            weight,
-            italic,
-            fs_type,
-        });
+        metas.push(build_face_meta(&name_data, &os2, &head));
     }
     if metas.is_empty() {
         return Err("字体中没有可用 face".to_string());
     }
     Ok(metas)
+}
+
+fn parse_face_metas(path: &Path) -> Result<Vec<FaceMeta>, String> {
+    match parse_face_metas_sfnt(path) {
+        Ok(Some(metas)) => Ok(metas),
+        Ok(None) | Err(_) => parse_face_metas_whole(path),
+    }
 }
 
 fn parse_name_table(data: &[u8]) -> Vec<String> {
@@ -684,6 +744,29 @@ fn subset_font_data(
     face_index: usize,
     chars: &BTreeSet<char>,
 ) -> Result<Vec<u8>, String> {
+    match subset_font_once(data, face_index, chars) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => {
+            // 部分 CJK CFF 字体（如部分 FOT 字体）在汉字字符程序末尾重复写了多个 endchar；
+            // allsorts 会严格报 "unused data left after 'endchar' operator"。
+            // 这里仅在该错误出现时，将尾部重复的 endchar 合并为一个后重试子集化。
+            if err.contains("endchar") {
+                if let Some(fixed) = sanitize_cff_trailing_endchars(data) {
+                    if let Ok(bytes) = subset_font_once(&fixed, face_index, chars) {
+                        return Ok(bytes);
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn subset_font_once(
+    data: &[u8],
+    face_index: usize,
+    chars: &BTreeSet<char>,
+) -> Result<Vec<u8>, String> {
     let scope = ReadScope::new(data);
     let font_data = scope
         .read::<FontData<'_>>()
@@ -711,6 +794,265 @@ fn subset_font_data(
         CmapTarget::Unicode,
     )
     .map_err(|e| format!("字体子集化失败：{e}"))
+}
+
+struct CffIndexInfo {
+    count: usize,
+    off_size: usize,
+    offsets_pos: usize,
+    data_start: usize,
+    end: usize,
+    offsets: Vec<usize>,
+}
+
+fn read_be_off(data: &[u8], pos: usize, size: usize) -> Option<usize> {
+    if pos.checked_add(size)? > data.len() || !(1..=4).contains(&size) {
+        return None;
+    }
+    let mut v = 0usize;
+    for i in 0..size {
+        v = (v << 8) | usize::from(data[pos + i]);
+    }
+    Some(v)
+}
+
+fn write_be_off(buf: &mut [u8], pos: usize, size: usize, value: usize) -> bool {
+    if pos.checked_add(size).map(|e| e > buf.len()).unwrap_or(true) || !(1..=4).contains(&size) {
+        return false;
+    }
+    if size < 4 && value >= (1usize << (8 * size)) {
+        return false;
+    }
+    for i in 0..size {
+        buf[pos + size - 1 - i] = ((value >> (8 * i)) & 0xFF) as u8;
+    }
+    true
+}
+
+fn parse_cff_index(data: &[u8], at: usize, limit: usize) -> Option<CffIndexInfo> {
+    if at.checked_add(2)? > limit {
+        return None;
+    }
+    let count = usize::from(u16::from_be_bytes([data[at], data[at + 1]]));
+    if count == 0 {
+        return Some(CffIndexInfo {
+            count: 0,
+            off_size: 0,
+            offsets_pos: at + 3,
+            data_start: at + 2,
+            end: at + 2,
+            offsets: Vec::new(),
+        });
+    }
+    if at.checked_add(3)? > limit {
+        return None;
+    }
+    let off_size = usize::from(data[at + 2]);
+    if !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let offsets_pos = at + 3;
+    let offsets_end = offsets_pos.checked_add((count + 1).checked_mul(off_size)?)?;
+    if offsets_end > limit {
+        return None;
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let v = read_be_off(data, offsets_pos + i * off_size, off_size)?;
+        if v == 0 {
+            return None;
+        }
+        offsets.push(v);
+    }
+    if offsets.windows(2).any(|w| w[0] > w[1]) {
+        return None;
+    }
+    let data_start = offsets_end;
+    let end = data_start.checked_add(*offsets.last()? - 1)?;
+    if end > limit {
+        return None;
+    }
+    Some(CffIndexInfo {
+        count,
+        off_size,
+        offsets_pos,
+        data_start,
+        end,
+        offsets,
+    })
+}
+
+fn parse_cff_dict_charstrings_offset(dict: &[u8]) -> Option<usize> {
+    let mut stack: Vec<i32> = Vec::new();
+    let mut i = 0usize;
+    while i < dict.len() {
+        let b = dict[i];
+        match b {
+            0..=21 => {
+                if b == 12 {
+                    i += 2;
+                    stack.clear();
+                    continue;
+                }
+                if b == 17 {
+                    let rel = *stack.last()?;
+                    return usize::try_from(rel).ok();
+                }
+                stack.clear();
+                i += 1;
+            }
+            28 => {
+                if i + 3 > dict.len() {
+                    return None;
+                }
+                stack.push(i16::from_be_bytes([dict[i + 1], dict[i + 2]]) as i32);
+                i += 3;
+            }
+            29 => {
+                if i + 5 > dict.len() {
+                    return None;
+                }
+                stack.push(i32::from_be_bytes([
+                    dict[i + 1],
+                    dict[i + 2],
+                    dict[i + 3],
+                    dict[i + 4],
+                ]));
+                i += 5;
+            }
+            30 => {
+                i += 1;
+                loop {
+                    if i >= dict.len() {
+                        return None;
+                    }
+                    let byte = dict[i];
+                    i += 1;
+                    if byte & 0x0F == 0x0F || byte >> 4 == 0x0F {
+                        break;
+                    }
+                }
+                stack.push(0);
+            }
+            32..=246 => {
+                stack.push(i32::from(b) - 139);
+                i += 1;
+            }
+            247..=250 => {
+                if i + 2 > dict.len() {
+                    return None;
+                }
+                stack.push(0);
+                i += 2;
+            }
+            251..=254 => {
+                if i + 2 > dict.len() {
+                    return None;
+                }
+                stack.push(0);
+                i += 2;
+            }
+            255 => {
+                if i + 5 > dict.len() {
+                    return None;
+                }
+                stack.push(0);
+                i += 5;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 复制字体并把 CFF CharStrings INDEX 中字符程序末尾重复的 `endchar` (0x0E) 合并为一个。
+/// 仅调整 CharStrings INDEX 内部的对象长度与偏移（保持后续 CFF 结构绝对偏移不变），
+/// 若字体不是单字体 SFNT/CFF 或没有需要修复的字符则返回 None。
+fn sanitize_cff_trailing_endchars(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || &data[0..4] == b"ttcf" {
+        return None;
+    }
+    let num_tables = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let mut cff_offset = None;
+    let mut cff_len = 0usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if rec + 16 > data.len() {
+            return None;
+        }
+        if &data[rec..rec + 4] == b"CFF " {
+            cff_offset = Some(u32::from_be_bytes([
+                data[rec + 8],
+                data[rec + 9],
+                data[rec + 10],
+                data[rec + 11],
+            ]) as usize);
+            cff_len = u32::from_be_bytes([
+                data[rec + 12],
+                data[rec + 13],
+                data[rec + 14],
+                data[rec + 15],
+            ]) as usize;
+            break;
+        }
+    }
+    let cff_start = cff_offset?;
+    let cff_end = cff_start.checked_add(cff_len)?;
+    if cff_start + 4 > data.len() || cff_end > data.len() || cff_len < 4 {
+        return None;
+    }
+    let hdr_size = usize::from(data[cff_start + 2]);
+    if hdr_size < 4 {
+        return None;
+    }
+    let name_idx = parse_cff_index(data, cff_start + hdr_size, cff_end)?;
+    let top_idx = parse_cff_index(data, name_idx.end, cff_end)?;
+    if top_idx.count == 0 {
+        return None;
+    }
+    let top_start = top_idx.data_start + top_idx.offsets[0] - 1;
+    let top_end = top_idx.data_start + top_idx.offsets[1] - 1;
+    let cs_rel = parse_cff_dict_charstrings_offset(&data[top_start..top_end])?;
+    let cs_at = cff_start.checked_add(cs_rel)?;
+    let cs_idx = parse_cff_index(data, cs_at, cff_end)?;
+    if cs_idx.count == 0 {
+        return None;
+    }
+
+    let mut out = data.to_vec();
+    let mut new_offsets = Vec::with_capacity(cs_idx.count + 1);
+    let mut write_pos = cs_idx.data_start;
+    new_offsets.push(1usize);
+    let mut changed = false;
+    for i in 0..cs_idx.count {
+        let s = cs_idx.data_start + cs_idx.offsets[i] - 1;
+        let e = cs_idx.data_start + cs_idx.offsets[i + 1] - 1;
+        if s > e || e > data.len() {
+            return None;
+        }
+        let obj = &data[s..e];
+        let trailing = obj.iter().rev().take_while(|&&b| b == 0x0E).count();
+        let keep = if trailing > 1 {
+            changed = true;
+            obj.len() - (trailing - 1)
+        } else {
+            obj.len()
+        };
+        if keep > 0 {
+            out[write_pos..write_pos + keep].copy_from_slice(&obj[..keep]);
+            write_pos += keep;
+        }
+        new_offsets.push(write_pos - cs_idx.data_start + 1);
+    }
+    if !changed {
+        return None;
+    }
+    for (i, off) in new_offsets.iter().enumerate() {
+        if !write_be_off(&mut out, cs_idx.offsets_pos + i * cs_idx.off_size, cs_idx.off_size, *off) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 // ---------- ASS parsing ----------
@@ -1573,14 +1915,45 @@ Comment: 0,0:00:10.00,0:00:12.00,Alt,,0,0,0,,注释不计入
         assert!(text.contains(&format!("fontname:{font_name}_0.ttf")));
         let _ = std::fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn bigram_similarity_ranks_abbreviated_names() {
-        assert!(bigram_dice("aotfmarufolkprob", "aotfmarufoprobold") > 0.6);
-        assert!(bigram_dice("aotfreiminpr6nb", "aotfreimpr6nbold") > 0.6);
-        assert!(bigram_dice("simhei", "simhei") == 1.0);
-        assert!(bigram_dice("simhei", "fzzhenghei") < 0.5);
-    }
-
 }
 
+#[cfg(test)]
+mod cff_sanitize_tests {
+    use super::*;
+
+    /// 构造一个最小 SFNT + CFF 字体：Name INDEX、Top DICT INDEX、CharStrings INDEX，
+    /// 其中 glyph 1 的字符程序以重复 endchar 结尾（0x8B=数字0, 0x0E 0x0E=endchar×2）。
+    fn synthetic_font_with_double_endchar() -> Vec<u8> {
+        let mut cff: Vec<u8> = vec![1, 0, 4, 1]; // header
+        cff.extend_from_slice(&[0, 1, 1, 1, 2, b'A']); // Name INDEX
+        // Top DICT INDEX: CharStrings offset = 21 (0x15), 用 29=5 字节整数编码
+        cff.extend_from_slice(&[0, 1, 1, 1, 7, 29, 0, 0, 0, 21, 17]);
+        // CharStrings INDEX (at 21): 2 glyphs, offsets [1,2,5]
+        cff.extend_from_slice(&[0, 2, 1, 1, 2, 5, 0x0e, 0x8b, 0x0e, 0x0e]);
+        assert_eq!(cff.len(), 31);
+
+        let mut font: Vec<u8> = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        font.extend_from_slice(b"CFF ");
+        font.extend_from_slice(&[0, 0, 0, 0]); // checksum
+        font.extend_from_slice(&28u32.to_be_bytes()); // offset
+        font.extend_from_slice(&(cff.len() as u32).to_be_bytes());
+        font.extend_from_slice(&cff);
+        font
+    }
+
+    #[test]
+    fn sanitize_collapses_only_trailing_duplicate_endchars() {
+        let font = synthetic_font_with_double_endchar();
+        let fixed = sanitize_cff_trailing_endchars(&font).expect("should detect duplicate endchars");
+        assert_eq!(fixed.len(), font.len());
+        let cs_at = 28 + 21;
+        // offsets 由 [1,2,5] 变为 [1,2,4]
+        assert_eq!(&fixed[cs_at + 3..cs_at + 6], &[1, 2, 4]);
+        // glyph1 字符程序变为 8B 0E
+        assert_eq!(&fixed[cs_at + 6..cs_at + 9], &[0x0e, 0x8b, 0x0e]);
+        // 已修复后再次检查不再有变化
+        assert!(sanitize_cff_trailing_endchars(&fixed).is_none());
+        // 非 SFNT 数据安全返回 None
+        assert!(sanitize_cff_trailing_endchars(b"not a font").is_none());
+    }
+}
