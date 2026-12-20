@@ -39,6 +39,10 @@ enum CachedValue {
     MovieSearch(Vec<MovieSearchItem>),
     TvSearch(Vec<TvSearchItem>),
     Titles(Vec<String>),
+    MovieDetail(MovieDetail),
+    TvDetail(TvDetail),
+    SeasonDetail(SeasonDetail),
+    CollectionDetail(CollectionDetail),
 }
 
 static TMDB_CACHE: Lazy<Mutex<HashMap<String, (Instant, CachedValue)>>> =
@@ -239,24 +243,52 @@ impl TmdbClient {
     // ---------- Details ----------
 
     pub async fn movie_detail(&self, id: i64) -> AppResult<MovieDetail> {
-        self.get(
-            &format!("/movie/{id}"),
-            &[("append_to_response", "release_dates,keywords".into())],
-        )
-        .await
+        let key = format!("md|{}|{id}", self.language);
+        if let Some(CachedValue::MovieDetail(v)) = cache_get(&key) {
+            return Ok(v);
+        }
+        let v: MovieDetail = self
+            .get(
+                &format!("/movie/{id}"),
+                &[("append_to_response", "release_dates,keywords".into())],
+            )
+            .await?;
+        cache_put(key, CachedValue::MovieDetail(v.clone()));
+        Ok(v)
     }
 
     pub async fn collection_detail(&self, id: i64) -> AppResult<CollectionDetail> {
-        self.get(&format!("/collection/{id}"), &[]).await
+        let key = format!("cd|{}|{id}", self.language);
+        if let Some(CachedValue::CollectionDetail(v)) = cache_get(&key) {
+            return Ok(v);
+        }
+        let v: CollectionDetail = self.get(&format!("/collection/{id}"), &[]).await?;
+        cache_put(key, CachedValue::CollectionDetail(v.clone()));
+        Ok(v)
     }
 
     pub async fn tv_detail(&self, id: i64) -> AppResult<TvDetail> {
-        self.get(&format!("/tv/{id}"), &[("append_to_response", "keywords".into())])
-            .await
+        let key = format!("td|{}|{id}", self.language);
+        if let Some(CachedValue::TvDetail(v)) = cache_get(&key) {
+            return Ok(v);
+        }
+        let v: TvDetail = self
+            .get(&format!("/tv/{id}"), &[("append_to_response", "keywords".into())])
+            .await?;
+        cache_put(key, CachedValue::TvDetail(v.clone()));
+        Ok(v)
     }
 
     pub async fn season_detail(&self, tv_id: i64, season_number: i32) -> AppResult<SeasonDetail> {
-        self.get(&format!("/tv/{tv_id}/season/{season_number}"), &[]).await
+        let key = format!("sd|{}|{tv_id}|{season_number}", self.language);
+        if let Some(CachedValue::SeasonDetail(v)) = cache_get(&key) {
+            return Ok(v);
+        }
+        let v: SeasonDetail = self
+            .get(&format!("/tv/{tv_id}/season/{season_number}"), &[])
+            .await?;
+        cache_put(key, CachedValue::SeasonDetail(v.clone()));
+        Ok(v)
     }
 
     // ---------- Images ----------

@@ -31,6 +31,10 @@ pub struct ScanContext {
     pub min_score: f64,
     pub today: NaiveDate,
     pub region: String,
+    /// 扫描内目录查找缓存：避免每集重复列出分类目录 / 作品目录 / 季目录
+    pub dir_cache: mover::DirCache,
+    /// 本次扫描移出文件后可能变空的源目录 id（扫描结束按需清理）
+    touched_dirs: std::sync::Mutex<HashSet<String>>,
 }
 
 impl ScanContext {
@@ -48,7 +52,25 @@ impl ScanContext {
             min_score,
             today: Utc::now().date_naive(),
             region,
+            dir_cache: mover::DirCache::new(),
+            touched_dirs: std::sync::Mutex::new(HashSet::new()),
         })
+    }
+
+    fn touch_dir(&self, dir_id: &str) {
+        if dir_id.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.touched_dirs.lock() {
+            guard.insert(dir_id.to_string());
+        }
+    }
+
+    fn take_touched_dirs(&self) -> HashSet<String> {
+        match self.touched_dirs.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => HashSet::new(),
+        }
     }
 }
 
@@ -357,6 +379,7 @@ struct InboxSnapshot {
     files_by_parent: HashMap<String, Vec<CloudFile>>,
     dirs_by_parent: HashMap<String, Vec<CloudFile>>,
     rel_by_parent: HashMap<String, String>,
+    dir_parent: HashMap<String, String>,
 }
 
 fn dir_skipped(name: &str, patterns: &[String]) -> bool {
@@ -385,6 +408,7 @@ async fn discover_inbox(
         files_by_parent: HashMap::new(),
         dirs_by_parent: HashMap::new(),
         rel_by_parent: HashMap::new(),
+        dir_parent: HashMap::new(),
     };
     let mut stack: Vec<(String, String)> = vec![(inbox.id.clone(), format!("/{}", inbox.name))];
     let mut visited: HashSet<String> = HashSet::new();
@@ -420,6 +444,7 @@ async fn discover_inbox(
                     .entry(dir_id.clone())
                     .or_default()
                     .push(d.clone());
+                snap.dir_parent.insert(d.file_id.clone(), dir_id.clone());
                 stack.push((d.file_id.clone(), format!("{rel}/{}", d.file_name)));
             }
         }
@@ -427,6 +452,45 @@ async fn discover_inbox(
     snap.videos
         .sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
     Ok(snap)
+}
+
+/// 按需清理 inbox 子目录：只处理本次扫描中移出过文件的目录，沿快照父链逐层向上；
+/// 每层最多 list 一次，非空立即停止，永不删除 inbox 本身。
+async fn cleanup_touched_inbox_dirs(
+    state: &AppState,
+    inbox_id: &str,
+    snap: &InboxSnapshot,
+    touched: HashSet<String>,
+) -> usize {
+    let mut removed = 0usize;
+    let mut checked: HashSet<String> = HashSet::new();
+    for start in touched {
+        let mut dir_id = start;
+        for _ in 0..64 {
+            if dir_id.is_empty() || dir_id == inbox_id || !checked.insert(dir_id.clone()) {
+                break;
+            }
+            let children = match state.guangya.list_all(&dir_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("cleanup inbox dir {dir_id} failed: {e}");
+                    break;
+                }
+            };
+            if !children.is_empty() {
+                break;
+            }
+            if state.guangya.delete_files(&[dir_id.clone()]).await.is_err() {
+                break;
+            }
+            removed += 1;
+            match snap.dir_parent.get(&dir_id) {
+                Some(parent) => dir_id = parent.clone(),
+                None => break,
+            }
+        }
+    }
+    removed
 }
 
 // ---------- Tasks ----------
@@ -592,7 +656,13 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
             .await?;
         emit_task(state, task_id).await;
     }
-    let _ = works::cleanup_flow_dirs(state).await;
+    let touched = ctx.take_touched_dirs();
+    if let Some(inbox) = ctx.dirs.get(FlowDir::Inbox) {
+        let removed = cleanup_touched_inbox_dirs(state, &inbox.id, &snap, touched).await;
+        if removed > 0 {
+            tracing::info!("scan: cleaned {removed} empty inbox dirs");
+        }
+    }
     let msg = format!("扫描完成：共 {total} 个视频，成功 {succeeded}，失败 {failed}");
     sqlx::query(
         "UPDATE tasks SET status = 'success', processed = $1, succeeded = $2, failed = $3, message = $4, finished_at = now() WHERE id = $5",
@@ -661,7 +731,7 @@ pub async fn process_media_file(
     match process_media_file_core(state, ctx, media_id, file, siblings, sibling_dirs, rel_dir).await {
         Ok(()) => Ok(true),
         Err(pf) => {
-            fail_media_file(state, media_id, file, pf.code, &pf.reason, pf.candidates, siblings).await?;
+            fail_media_file(state, ctx, media_id, file, pf.code, &pf.reason, pf.candidates, siblings).await?;
             Ok(false)
         }
     }
@@ -700,34 +770,9 @@ async fn process_media_file_core(
         .execute(&state.pool)
         .await?;
 
-    // 1. Remote probe with ffprobe through the internal Range proxy (no full download).
-    // Re-matching an already probed file reuses the stored real probe result.
-    let ext = subtitle::ext_of(&file.file_name);
-    let reused_probe: Option<MediaProbe> = if row.forced {
-        row.probe
-            .clone()
-            .and_then(|v| serde_json::from_value::<MediaProbe>(v).ok())
-    } else {
-        None
-    };
-    let probe = match reused_probe {
-        Some(p) => p,
-        None => {
-            let probe_url = format!(
-                "{}/internal/probe/{}?token={}",
-                state.probe_base_url,
-                urlencoding::encode(&file.file_id),
-                urlencoding::encode(&state.probe_token)
-            );
-            probe::probe_source(&probe_url, &ctx.scan.ffprobe_path, ctx.scan.probe_timeout_secs)
-                .await
-                .map_err(|e| fail("probe_failed", e.to_string()))?
-        }
-    };
-    let probe_val = serde_json::to_value(&probe).unwrap_or(Value::Null);
-
-    // 2. Parse filename. For re-matching prefer the parse of the ORIGINAL filename captured at scan
+    // 1. Parse filename. For re-matching prefer the parse of the ORIGINAL filename captured at scan
     // time, because the cloud file may already carry a renamed (previously matched) filename.
+    let ext = subtitle::ext_of(&file.file_name);
     let stem = subtitle::stem_of(&file.file_name);
     let mut parsed = if row.forced {
         row.parsed
@@ -752,14 +797,13 @@ async fn process_media_file_core(
         }
     }
     let parsed_val = serde_json::to_value(&parsed).unwrap_or(Value::Null);
-    sqlx::query("UPDATE media_files SET parsed = $1, probe = $2, updated_at = now() WHERE id = $3")
+    sqlx::query("UPDATE media_files SET parsed = $1, updated_at = now() WHERE id = $2")
         .bind(&parsed_val)
-        .bind(&probe_val)
         .bind(media_id)
         .execute(&state.pool)
         .await?;
 
-    // 3. Resolve TMDB entity
+    // 2. Resolve TMDB entity
     let (tmdb_type, tmdb_id): (String, i64) = if row.forced {
         let ty = row.tmdb_type.clone().unwrap_or_default();
         let id = row.tmdb_id.unwrap_or(0);
@@ -817,10 +861,48 @@ async fn process_media_file_core(
     };
 
     if tmdb_type == "tv" {
-        process_tv(state, ctx, &row, file, siblings, sibling_dirs, &parsed, parsed_val, probe, probe_val, tmdb_id, ext).await
+        process_tv(state, ctx, &row, file, siblings, sibling_dirs, &parsed, parsed_val, tmdb_id, ext).await
     } else {
-        process_movie(state, ctx, &row, file, siblings, sibling_dirs, &parsed, parsed_val, probe, probe_val, tmdb_id, ext).await
+        process_movie(state, ctx, &row, file, siblings, sibling_dirs, &parsed, parsed_val, tmdb_id, ext).await
     }
+}
+
+/// 远端 ffprobe（经由内部 Range 代理，不下载完整视频）；强制重匹配复用已保存的真实探测结果。
+/// 仅在解析、TMDB 匹配与重复检查都通过后才调用，失败/重复文件不再浪费探测。
+async fn probe_media(
+    state: &AppState,
+    ctx: &ScanContext,
+    row: &MediaFileRow,
+    file: &CloudFile,
+) -> Result<(MediaProbe, Value), ProcessFail> {
+    let reused_probe: Option<MediaProbe> = if row.forced {
+        row.probe
+            .clone()
+            .and_then(|v| serde_json::from_value::<MediaProbe>(v).ok())
+    } else {
+        None
+    };
+    let probe = match reused_probe {
+        Some(p) => p,
+        None => {
+            let probe_url = format!(
+                "{}/internal/probe/{}?token={}",
+                state.probe_base_url,
+                urlencoding::encode(&file.file_id),
+                urlencoding::encode(&state.probe_token)
+            );
+            probe::probe_source(&probe_url, &ctx.scan.ffprobe_path, ctx.scan.probe_timeout_secs)
+                .await
+                .map_err(|e| fail("probe_failed", e.to_string()))?
+        }
+    };
+    let probe_val = serde_json::to_value(&probe).unwrap_or(Value::Null);
+    let _ = sqlx::query("UPDATE media_files SET probe = $1, updated_at = now() WHERE id = $2")
+        .bind(&probe_val)
+        .bind(row.id)
+        .execute(&state.pool)
+        .await;
+    Ok((probe, probe_val))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -833,8 +915,6 @@ async fn process_movie(
     sibling_dirs: &[CloudFile],
     parsed: &ParsedMedia,
     parsed_val: Value,
-    probe: MediaProbe,
-    probe_val: Value,
     movie_id: i64,
     ext: String,
 ) -> Result<(), ProcessFail> {
@@ -914,6 +994,7 @@ async fn process_movie(
                 format!("电影《{}》已存在于合集《{}》中", detail.title, work.title),
             ));
         }
+        let (probe, probe_val) = probe_media(state, ctx, row, file).await?;
         let movie_folder_ctx = NameContext {
             title: detail.title.clone(),
             original_title: detail.original_title.clone(),
@@ -990,6 +1071,7 @@ async fn process_movie(
         if item.present {
             return Err(fail("duplicate", format!("电影《{}》的文件已存在", detail.title)));
         }
+        let (probe, probe_val) = probe_media(state, ctx, row, file).await?;
         let category = if work.category.is_empty() {
             computed_category.clone()
         } else {
@@ -1068,8 +1150,6 @@ async fn process_tv(
     sibling_dirs: &[CloudFile],
     parsed: &ParsedMedia,
     parsed_val: Value,
-    probe: MediaProbe,
-    probe_val: Value,
     tv_id: i64,
     ext: String,
 ) -> Result<(), ProcessFail> {
@@ -1164,6 +1244,7 @@ async fn process_tv(
             ),
         ));
     }
+    let (probe, probe_val) = probe_media(state, ctx, row, file).await?;
     let primary = *targets.first().unwrap();
     let season_ctx = NameContext {
         season: Some(season),
@@ -1238,38 +1319,54 @@ async fn place_and_finish(
         let category = plan.category.clone();
 
         // 目标分类目录（分类为空时就是流转目录本身）
-        let container_id = mover::ensure_category_parent(&state.guangya, &dst_dir.id, &category)
-            .await
-            .map_err(|e| AppError::upstream(format!("准备分类目录失败：{e}")))?;
+        let container_id = mover::ensure_category_parent_cached(
+            &state.guangya,
+            &dst_dir.id,
+            &category,
+            Some(&ctx.dir_cache),
+        )
+        .await
+        .map_err(|e| AppError::upstream(format!("准备分类目录失败：{e}")))?;
 
         let mut folder_id = work.folder_id.clone().filter(|s| !s.is_empty());
 
         // 作品所在流转目录/分类目录变化时，先把作品目录整体移动过去（如 incomplete → staging、或首次启用分类）
         if work.status != desired_status || work.category != category {
             if let Some(fid) = folder_id.clone() {
-                let moved = mover::move_folder_merge(&state.guangya, &fid, &work.folder_name, &container_id)
+                let _ = mover::move_folder_merge(&state.guangya, &fid, &work.folder_name, &container_id)
                     .await
                     .map_err(|e| AppError::upstream(format!("移动作品目录失败：{e}")))?;
-                folder_id = Some(moved);
+                // 目录被移动后缓存失效（目标路径随后由 ensure_folder_path_cached 重新解析）
+                ctx.dir_cache.clear();
             }
         }
-        let ensured = mover::ensure_folder_path(&state.guangya, &container_id, &plan.segments)
-            .await
-            .map_err(|e| AppError::upstream(format!("准备目标目录失败：{e}")))?;
+        let ensured = mover::ensure_folder_path_cached(
+            &state.guangya,
+            &container_id,
+            &plan.segments,
+            Some(&ctx.dir_cache),
+        )
+        .await
+        .map_err(|e| AppError::upstream(format!("准备目标目录失败：{e}")))?;
         let leaf_id = ensured.leaf_id.clone();
         folder_id = Some(ensured.top_id.clone());
 
-        // Move + rename the video
-        state
-            .guangya
-            .move_files(&[file.file_id.clone()], &leaf_id)
-            .await
-            .map_err(|e| AppError::upstream(format!("移动视频文件失败：{e}")))?;
-        state
-            .guangya
-            .rename(&file.file_id, &plan.final_name)
-            .await
-            .map_err(|e| AppError::upstream(format!("重命名视频文件失败：{e}")))?;
+        // Move + rename the video (skip calls that would be no-ops)
+        if file.parent_id != leaf_id {
+            state
+                .guangya
+                .move_files(&[file.file_id.clone()], &leaf_id)
+                .await
+                .map_err(|e| AppError::upstream(format!("移动视频文件失败：{e}")))?;
+            ctx.touch_dir(&file.parent_id);
+        }
+        if file.file_name != plan.final_name {
+            state
+                .guangya
+                .rename(&file.file_id, &plan.final_name)
+                .await
+                .map_err(|e| AppError::upstream(format!("重命名视频文件失败：{e}")))?;
+        }
 
         let mut target_segments: Vec<String> = Vec::with_capacity(plan.segments.len() + 1);
         if !category.is_empty() {
@@ -1322,9 +1419,21 @@ async fn place_and_finish(
         )
         .await;
 
-        // Companions (same-stem subtitles / audio / fonts) — best effort, failures are logged.
+        // Companions (same-stem subtitles / audio / fonts) + sibling Fonts directory:
+        // batch move (one API call) → bounded-concurrency rename → one multi-row DB insert.
+        struct CompanionRow {
+            cloud_file_id: String,
+            parent_id: String,
+            original_name: String,
+            role: String,
+            lang: String,
+            target_name: String,
+            moved: bool,
+        }
+        let mut comp_rows: Vec<CompanionRow> = Vec::new();
         let video_stem = subtitle::stem_of(&file.file_name);
-        let mut companion_plans: Vec<(String, String, CompanionRole, Option<String>, String)> = Vec::new();
+        let mut comp_plans: Vec<(String, String, CompanionRole, Option<String>, String, String)> =
+            Vec::new();
         for sib in siblings {
             if sib.file_id == file.file_id || sib.is_dir {
                 continue;
@@ -1338,37 +1447,85 @@ async fn place_and_finish(
                         None => format!("{}.{}", plan.final_stem, cext),
                     },
                 };
-                companion_plans.push((sib.file_id.clone(), sib.file_name.clone(), info.role, info.lang_tags, target_name));
+                comp_plans.push((
+                    sib.file_id.clone(),
+                    sib.file_name.clone(),
+                    info.role,
+                    info.lang_tags,
+                    target_name,
+                    sib.parent_id.clone(),
+                ));
             }
-        }
-        for (cfid, orig, role, lang, target) in &companion_plans {
-            let moved = async {
-                state.guangya.move_files(&[cfid.clone()], &leaf_id).await?;
-                state.guangya.rename(cfid, target).await?;
-                Ok::<(), AppError>(())
-            }
-            .await;
-            let ok = moved.is_ok();
-            if let Err(e) = &moved {
-                tracing::warn!("companion {} handling failed: {e}", orig);
-            }
-            let _ = sqlx::query(
-                "INSERT INTO companion_files (media_file_id, cloud_file_id, parent_id, original_name, role, lang_tags, target_name, moved) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind(media_id)
-            .bind(cfid)
-            .bind(&leaf_id)
-            .bind(orig)
-            .bind(role.as_str())
-            .bind(lang.as_deref().unwrap_or(""))
-            .bind(target)
-            .bind(ok)
-            .execute(&state.pool)
-            .await;
         }
 
-        // Sibling Fonts/ directory fonts move to <leaf>/Fonts/<original name>
+        // 1) move companions in one batch; fall back to per-file moves on batch failure
+        let mut move_ok: Vec<bool> = vec![true; comp_plans.len()];
+        let need_move: Vec<usize> = comp_plans
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.5 != leaf_id)
+            .map(|(i, _)| i)
+            .collect();
+        if !need_move.is_empty() {
+            let ids: Vec<String> = need_move.iter().map(|&i| comp_plans[i].0.clone()).collect();
+            match state.guangya.move_files(&ids, &leaf_id).await {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::warn!("batch move companions failed, fallback per file: {e}");
+                    for &i in &need_move {
+                        move_ok[i] = state
+                            .guangya
+                            .move_files(&[comp_plans[i].0.clone()], &leaf_id)
+                            .await
+                            .is_ok();
+                    }
+                }
+            }
+            for &i in &need_move {
+                if move_ok[i] {
+                    ctx.touch_dir(&comp_plans[i].5);
+                }
+            }
+        }
+
+        // 2) rename only when the name actually changes; bounded concurrency (4 at a time)
+        let mut rename_ok: Vec<bool> = vec![true; comp_plans.len()];
+        let rename_jobs: Vec<(usize, String, String)> = comp_plans
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| move_ok[*i] && p.1 != p.4)
+            .map(|(i, p)| (i, p.0.clone(), p.4.clone()))
+            .collect();
+        for chunk in rename_jobs.chunks(4) {
+            let results = futures::future::join_all(chunk.iter().map(|(_, cfid, target)| {
+                let g = &state.guangya;
+                let cfid = cfid.clone();
+                let target = target.clone();
+                async move { g.rename(&cfid, &target).await }
+            }))
+            .await;
+            for ((idx, _, _), res) in chunk.iter().zip(results) {
+                if let Err(e) = res {
+                    tracing::warn!("companion {} handling failed: {e}", comp_plans[*idx].1);
+                    rename_ok[*idx] = false;
+                }
+            }
+        }
+        for (i, (cfid, orig, role, lang, target, _src_parent)) in
+            comp_plans.into_iter().enumerate()
+        {
+            comp_rows.push(CompanionRow {
+                cloud_file_id: cfid,
+                parent_id: leaf_id.clone(),
+                original_name: orig,
+                role: role.as_str().to_string(),
+                lang: lang.unwrap_or_default(),
+                target_name: target,
+                moved: move_ok[i] && rename_ok[i],
+            });
+        }
+
+        // 3) Sibling Fonts/ directory fonts move to <leaf>/Fonts/<original name> (batch move)
         if let Some(fdir) = sibling_dirs
             .iter()
             .find(|d| d.is_dir && subtitle::is_fonts_dir(&d.file_name))
@@ -1376,38 +1533,82 @@ async fn place_and_finish(
             if let Ok(files) = state.guangya.list_all(&fdir.file_id).await {
                 let font_files: Vec<CloudFile> = files.into_iter().filter(|f| !f.is_dir).collect();
                 if !font_files.is_empty() {
-                    if let Ok(fonts_dir) = mover::ensure_folder_path(
+                    if let Ok(fonts_dir) = mover::ensure_folder_path_cached(
                         &state.guangya,
                         &leaf_id,
                         &["Fonts".to_string()],
+                        Some(&ctx.dir_cache),
                     )
                     .await
                     {
-                        for f in &font_files {
-                            let ok = state
-                                .guangya
-                                .move_files(&[f.file_id.clone()], &fonts_dir.leaf_id)
-                                .await
-                                .is_ok();
-                            let _ = sqlx::query(
-                                "INSERT INTO companion_files (media_file_id, cloud_file_id, parent_id, original_name, role, lang_tags, target_name, moved) \
-                                 VALUES ($1, $2, $3, $4, 'font', '', $5, $6)",
-                            )
-                            .bind(media_id)
-                            .bind(&f.file_id)
-                            .bind(&fonts_dir.leaf_id)
-                            .bind(&f.file_name)
-                            .bind(format!("Fonts/{}", f.file_name))
-                            .bind(ok)
-                            .execute(&state.pool)
-                            .await;
+                        let font_ids: Vec<String> =
+                            font_files.iter().map(|f| f.file_id.clone()).collect();
+                        let mut moved_flags = vec![true; font_files.len()];
+                        match state.guangya.move_files(&font_ids, &fonts_dir.leaf_id).await {
+                            Ok(()) => {}
+                            Err(e) => {
+                                tracing::warn!("batch move fonts failed, fallback per file: {e}");
+                                for (i, f) in font_files.iter().enumerate() {
+                                    moved_flags[i] = state
+                                        .guangya
+                                        .move_files(&[f.file_id.clone()], &fonts_dir.leaf_id)
+                                        .await
+                                        .is_ok();
+                                }
+                            }
+                        }
+                        for (i, f) in font_files.iter().enumerate() {
+                            if moved_flags[i] {
+                                ctx.touch_dir(&f.parent_id);
+                            }
+                            comp_rows.push(CompanionRow {
+                                cloud_file_id: f.file_id.clone(),
+                                parent_id: fonts_dir.leaf_id.clone(),
+                                original_name: f.file_name.clone(),
+                                role: "font".into(),
+                                lang: String::new(),
+                                target_name: format!("Fonts/{}", f.file_name),
+                                moved: moved_flags[i],
+                            });
                         }
                     }
                 }
             }
         }
 
-        let _ = works::cleanup_flow_dirs(state).await;
+        // 4) single multi-row insert for all companion records
+        if !comp_rows.is_empty() {
+            let media_ids: Vec<i64> = comp_rows.iter().map(|_| media_id).collect();
+            let cloud_ids: Vec<String> =
+                comp_rows.iter().map(|r| r.cloud_file_id.clone()).collect();
+            let parent_ids: Vec<String> = comp_rows.iter().map(|r| r.parent_id.clone()).collect();
+            let original_names: Vec<String> =
+                comp_rows.iter().map(|r| r.original_name.clone()).collect();
+            let roles: Vec<String> = comp_rows.iter().map(|r| r.role.clone()).collect();
+            let langs: Vec<String> = comp_rows.iter().map(|r| r.lang.clone()).collect();
+            let target_names: Vec<String> =
+                comp_rows.iter().map(|r| r.target_name.clone()).collect();
+            let moved_flags: Vec<bool> = comp_rows.iter().map(|r| r.moved).collect();
+            if let Err(e) = sqlx::query(
+                "INSERT INTO companion_files (media_file_id, cloud_file_id, parent_id, original_name, role, lang_tags, target_name, moved) \
+                 SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bool[])",
+            )
+            .bind(&media_ids)
+            .bind(&cloud_ids)
+            .bind(&parent_ids)
+            .bind(&original_names)
+            .bind(&roles)
+            .bind(&langs)
+            .bind(&target_names)
+            .bind(&moved_flags)
+            .execute(&state.pool)
+            .await
+            {
+                tracing::warn!("insert companion rows failed: {e}");
+            }
+        }
+
+        // 空目录清理延迟到扫描结束按需执行，避免每个文件全量遍历云盘目录树
         Ok(())
     }
     .await;
@@ -1471,6 +1672,7 @@ async fn place_and_finish(
 
 async fn fail_media_file(
     state: &AppState,
+    ctx: &ScanContext,
     media_id: i64,
     file: &CloudFile,
     code: &str,
@@ -1491,6 +1693,7 @@ async fn fail_media_file(
         let moved = async {
             let ensured = mover::ensure_folder_path(&state.guangya, &failed.id, &[sub.to_string()]).await?;
             let mut ids = vec![file.file_id.clone()];
+            let mut source_dirs = vec![file.parent_id.clone()];
             let video_stem = subtitle::stem_of(&file.file_name);
             for s in siblings {
                 if s.file_id != file.file_id
@@ -1498,14 +1701,20 @@ async fn fail_media_file(
                     && subtitle::classify_companion(&s.file_name, video_stem).is_some()
                 {
                     ids.push(s.file_id.clone());
+                    source_dirs.push(s.parent_id.clone());
                 }
             }
             state.guangya.move_files(&ids, &ensured.leaf_id).await?;
-            Ok::<String, AppError>(ensured.leaf_id)
+            Ok::<(String, Vec<String>), AppError>((ensured.leaf_id, source_dirs))
         }
         .await;
         match moved {
-            Ok(lid) => new_parent = Some(lid),
+            Ok((lid, source_dirs)) => {
+                new_parent = Some(lid);
+                for d in &source_dirs {
+                    ctx.touch_dir(d);
+                }
+            }
             Err(e) => tracing::warn!("move failed file to failed dir failed: {e}"),
         }
     }
@@ -1771,6 +1980,7 @@ async fn run_retry_all_failed(state: AppState, ids: Vec<i64>) {
         g.failed = failed;
         g.current.clear();
     }
+    let _ = works::cleanup_flow_dirs(&state).await;
     let msg = format!("全部重试完成：成功 {succeeded}，仍失败 {failed}");
     {
         let mut g = state.retry_batch.inner.lock().await;

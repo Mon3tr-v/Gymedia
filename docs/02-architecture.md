@@ -43,10 +43,10 @@
 | `tmdb.rs` | TMDB 客户端：搜索电影/剧集、详情、合集、季集、图片；按配置构造带代理的 reqwest Client |
 | `media/parser.rs` | 文件名 → 标题、年份、季/集（含范围）、类型提示、压制组 |
 | `media/subtitle.rs` | 伴随文件分类（字幕/音轨/字体）与语言后缀规范化 |
-| `media/probe.rs` | 解析 ffprobe JSON → 分辨率/编码/HDR/码率/帧率/声道等；`probe_source` 支持本地路径或 HTTP URL（带 `-rw_timeout`） |
+| `media/probe.rs` | 解析 ffprobe JSON → 分辨率/编码/HDR/码率/帧率/声道等；`probe_source` 支持本地路径或 HTTP URL（带 `-rw_timeout`）；仅在匹配与去重通过后执行 |
 | `api/probe.rs` | 仅容器内访问的 Range 探测代理：`/internal/probe/{fileId}?token=...`，校验进程随机 `probe_token`，把 `Range` 头转发到光鸭签名下载链接并流式回传（206/200 及 Content-Range 等头）；不在 `/api` 下，nginx 不反代，对外不可见 |
 | `media/naming.rs` | `{token}` 模板校验、渲染、清理与文件名安全化 |
-| `pipeline/mover.rs` | 云盘目录查找/确保存在、文件夹移动合并、空目录递归清理（保护 root 与 5 个流转目录） |
+| `pipeline/mover.rs` | 云盘目录查找/确保存在（可选扫描内缓存 `DirCache`）、文件夹移动合并、空目录单次 DFS 清理（保护 root 与 5 个流转目录） |
 | `pipeline/works.rs` | 作品元数据 upsert、条目同步、完整度计算、流转状态同步、确认入库、忽略、提醒 |
 | `pipeline/mod.rs` | 扫描任务生命周期、inbox 递归发现、单文件处理（探测→解析→匹配→落盘）、失败处理、手动重匹配 |
 | `jobs.rs` | 启动时把残留 running 任务标记失败；按 `refreshHours` 定时刷新未播内容 |

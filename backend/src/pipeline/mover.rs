@@ -1,6 +1,7 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 
 use crate::error::{AppError, AppResult};
 use crate::guangya::{CloudFile, GuangyaManager};
@@ -8,6 +9,43 @@ use crate::guangya::{CloudFile, GuangyaManager};
 pub struct EnsuredPath {
     pub top_id: String,
     pub leaf_id: String,
+}
+
+/// 扫描内目录查找缓存：`(父目录 id, 名称小写) -> 目录 id`。
+/// 仅在单次扫描中复用，避免每集重复列出分类目录 / 作品目录 / 季目录。
+#[derive(Default)]
+pub struct DirCache {
+    map: Mutex<HashMap<(String, String), String>>,
+}
+
+impl DirCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(parent_id: &str, name: &str) -> (String, String) {
+        (parent_id.to_string(), name.trim().to_lowercase())
+    }
+
+    fn get(&self, parent_id: &str, name: &str) -> Option<String> {
+        let guard = self.map.lock().ok()?;
+        guard.get(&Self::key(parent_id, name)).cloned()
+    }
+
+    fn put(&self, parent_id: &str, name: &str, id: &str) {
+        if let Ok(mut guard) = self.map.lock() {
+            if guard.len() >= 20_000 {
+                guard.clear();
+            }
+            guard.insert(Self::key(parent_id, name), id.to_string());
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.clear();
+        }
+    }
 }
 
 pub async fn find_child_dir(
@@ -21,12 +59,49 @@ pub async fn find_child_dir(
         .find(|c| c.is_dir && c.file_name.eq_ignore_ascii_case(name.trim())))
 }
 
+async fn lookup_child_dir(
+    g: &GuangyaManager,
+    parent_id: &str,
+    name: &str,
+    cache: Option<&DirCache>,
+) -> AppResult<Option<String>> {
+    let clean = name.trim();
+    if let Some(c) = cache {
+        if let Some(id) = c.get(parent_id, clean) {
+            return Ok(Some(id));
+        }
+    }
+    let children = g.list_all(parent_id).await?;
+    let found = children
+        .iter()
+        .find(|c| c.is_dir && c.file_name.eq_ignore_ascii_case(clean))
+        .map(|c| c.file_id.clone());
+    if let Some(c) = cache {
+        for d in children.iter().filter(|x| x.is_dir) {
+            c.put(parent_id, &d.file_name, &d.file_id);
+        }
+        if let Some(id) = &found {
+            c.put(parent_id, clean, id);
+        }
+    }
+    Ok(found)
+}
+
 /// Ensures every folder segment below `base_id` exists (creating missing ones, case-insensitive lookup).
 /// Returns the id of the top-most segment folder (first segment) and the leaf folder.
 pub async fn ensure_folder_path(
     g: &GuangyaManager,
     base_id: &str,
     segments: &[String],
+) -> AppResult<EnsuredPath> {
+    ensure_folder_path_cached(g, base_id, segments, None).await
+}
+
+pub async fn ensure_folder_path_cached(
+    g: &GuangyaManager,
+    base_id: &str,
+    segments: &[String],
+    cache: Option<&DirCache>,
 ) -> AppResult<EnsuredPath> {
     let mut current = base_id.to_string();
     let mut top: Option<String> = None;
@@ -35,10 +110,15 @@ pub async fn ensure_folder_path(
         if clean.is_empty() {
             return Err(AppError::internal("生成的目标目录名为空"));
         }
-        let child = find_child_dir(g, &current, clean).await?;
-        let id = match child {
-            Some(c) => c.file_id,
-            None => g.create_dir(&current, clean).await?.file_id,
+        let id = match lookup_child_dir(g, &current, clean, cache).await? {
+            Some(id) => id,
+            None => {
+                let created = g.create_dir(&current, clean).await?.file_id;
+                if let Some(c) = cache {
+                    c.put(&current, clean, &created);
+                }
+                created
+            }
         };
         if top.is_none() {
             top = Some(id.clone());
@@ -102,7 +182,7 @@ pub async fn move_folder_merge(
     move_folder_merge_inner(g, folder_id, folder_name, target_parent_id).await
 }
 
-/// Recursively removes empty folders under `root_id` (deepest first).
+/// Recursively removes empty folders under `root_id` in a single bottom-up traversal.
 /// Ids in `protected` (root itself + the 5 flow dirs) are never removed.
 /// Folders are deleted through the cloud recycle bin (never permanently).
 pub async fn cleanup_empty_dirs(
@@ -110,44 +190,49 @@ pub async fn cleanup_empty_dirs(
     root_id: &str,
     protected: &HashSet<String>,
 ) -> AppResult<usize> {
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    let mut dirs: Vec<(String, usize)> = Vec::new();
-    queue.push_back((root_id.to_string(), 0));
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(root_id.to_string());
-    while let Some((id, depth)) = queue.pop_front() {
+    let mut removed = 0usize;
+    cleanup_dir_bottom_up(g, root_id, protected, 0, &mut removed).await;
+    Ok(removed)
+}
+
+/// Returns `true` only when this directory was actually emptied and deleted (so the parent may become empty).
+fn cleanup_dir_bottom_up<'a>(
+    g: &'a GuangyaManager,
+    dir_id: &'a str,
+    protected: &'a HashSet<String>,
+    depth: usize,
+    removed: &'a mut usize,
+) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
         if depth > 64 {
-            continue;
+            return false;
         }
-        let children = match g.list_all(&id).await {
+        let children = match g.list_all(dir_id).await {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!("cleanup: list {id} failed: {e}");
-                continue;
+                tracing::warn!("cleanup: list {dir_id} failed: {e}");
+                return false;
             }
         };
+        let mut empty = true;
         for c in children {
-            if c.is_dir && visited.insert(c.file_id.clone()) {
-                dirs.push((c.file_id.clone(), depth + 1));
-                queue.push_back((c.file_id, depth + 1));
+            if c.is_dir {
+                if !cleanup_dir_bottom_up(g, &c.file_id, protected, depth + 1, removed).await {
+                    empty = false;
+                }
+            } else {
+                empty = false;
             }
         }
-    }
-    dirs.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut removed = 0usize;
-    for (id, _) in dirs {
-        if protected.contains(&id) {
-            continue;
+        if empty && depth > 0 && !protected.contains(dir_id) {
+            if g.delete_files(&[dir_id.to_string()]).await.is_ok() {
+                *removed += 1;
+                return true;
+            }
         }
-        let children = match g.list_all(&id).await {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if children.is_empty() && g.delete_files(&[id.clone()]).await.is_ok() {
-            removed += 1;
-        }
-    }
-    Ok(removed)
+        // root、受保护目录、非空目录或删除失败：对父目录来说仍然存在
+        false
+    })
 }
 
 /// Ensures the category folder (when non-empty) under a flow directory and returns its id.
@@ -157,11 +242,22 @@ pub async fn ensure_category_parent(
     flow_dir_id: &str,
     category: &str,
 ) -> AppResult<String> {
+    ensure_category_parent_cached(g, flow_dir_id, category, None).await
+}
+
+pub async fn ensure_category_parent_cached(
+    g: &GuangyaManager,
+    flow_dir_id: &str,
+    category: &str,
+    cache: Option<&DirCache>,
+) -> AppResult<String> {
     let c = category.trim();
     if c.is_empty() {
         return Ok(flow_dir_id.to_string());
     }
-    Ok(ensure_folder_path(g, flow_dir_id, &[c.to_string()]).await?.leaf_id)
+    Ok(ensure_folder_path_cached(g, flow_dir_id, &[c.to_string()], cache)
+        .await?
+        .leaf_id)
 }
 
 /// Ensures `<flow>/<category?>/<folder_name>` and returns the id of the work folder itself.
@@ -173,4 +269,21 @@ pub async fn ensure_work_folder(
 ) -> AppResult<String> {
     let parent = ensure_category_parent(g, flow_dir_id, category).await?;
     Ok(ensure_folder_path(g, &parent, &[folder_name.to_string()]).await?.top_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_cache_keys_are_case_insensitive_per_parent() {
+        let cache = DirCache::new();
+        cache.put("p1", "Movies", "d1");
+        assert_eq!(cache.get("p1", "movies"), Some("d1".into()));
+        assert_eq!(cache.get("p2", "movies"), None);
+        cache.put("p1", " movies ", "d2");
+        assert_eq!(cache.get("p1", "MOVIES"), Some("d2".into()));
+        cache.clear();
+        assert_eq!(cache.get("p1", "Movies"), None);
+    }
 }

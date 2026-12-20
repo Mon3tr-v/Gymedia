@@ -6,28 +6,30 @@
 inbox（递归扫描，跳过 skip_dirs）
   │  发现视频文件 + 同名伴随文件（字幕/音轨/字体）+ 同级 Fonts 目录
   ▼
-[1] ffprobe 远程探测：ffprobe 请求本机 /internal/probe/{fileId}（仅容器内可见的 Range 代理）→
-    代理把 Range 头转发到光鸭签名链接 → ffprobe 只读取头部/尾部等元数据（mp4 的 moov、mkv 的 cues 等），
-    不下载完整视频、不落盘；超时由 probeTimeoutSecs 控制（-rw_timeout）
-  │   失败 → failed/probe_failed
+[1] 文件名解析：标题 / 年份 / 季集（SxxExx、1x02、第N集、[01]）/ 组名
   ▼
-[2] 文件名解析：标题 / 年份 / 季集（SxxExx、1x02、第N集、[01]）/ 组名
-  ▼
-[3] TMDB 匹配（带代理）
+[2] TMDB 匹配（带代理）
   │   · 有季集特征 → 搜 tv；否则搜 movie
   │   · 标题相似度 + 年份加权；多候选或低于 min_match_score → failed/unmatched（保存候选）
   │   · 初始最高分 < 0.9 时补查候选的 TMDB alternative_titles + translations（多语言译名），
   │     用「主标题 / 原名 / 全部别名译名」取最高相似度重新打分（解决英文文件名 vs 仅返回中文本地化名+日文原名 → 0 分，
   │     如 GIRLS BAND CRY → 少女乐队的呐喊 / ガールズバンドクライ，别名含 Girls Band Cry 后得分 1.0）
-  │   · TMDB 搜索结果与别名/译名做进程内 30 分钟缓存（搜索 key 含语言/年份/关键词；别名 key 含类型/ID/语言），
-  │     逐集扫描/全部重试时同一作品只请求一次详情
+  │   · TMDB 搜索结果、别名/译名、详情（movie/tv/season/collection detail）都做进程内 30 分钟缓存
+  │     （key 含类型/ID/语言），逐集扫描/全部重试时同一作品只请求一次详情
   │   · 手动重匹配：failed 页填 TMDB ID / 选候选 → 从 failed 目录继续流转
   ▼
-[4] 作品（work）与条目（work_item）同步
+[3] 作品（work）与条目（work_item）同步
   │   · 单部电影 → kind=movie，1 个 item
   │   · 属于 TMDB 合集（belongs_to_collection）→ kind=collection，合集内每部电影 1 个 item
   │   · 剧集 → kind=tv，S00–Sxx 每集 1 个 item（含特别篇）
-  │   · 条目已存在（重复文件）→ failed/duplicate
+  │   · 条目已存在（重复文件）→ failed/duplicate（此时尚未探测）
+  ▼
+[4] ffprobe 远程探测（仅在解析、TMDB 匹配与重复检查都通过后执行）：
+     ffprobe 请求本机 /internal/probe/{fileId}（仅容器内可见的 Range 代理）→
+     代理把 Range 头转发到光鸭签名链接（签名链接进程内缓存 5 分钟，失效时自动重取一次）→
+     ffprobe 只读取头部/尾部等元数据（mp4 的 moov、mkv 的 cues 等），
+     不下载完整视频、不落盘；超时由 probeTimeoutSecs 控制（-rw_timeout）
+  │   失败 → failed/probe_failed
   ▼
 [5] 分类：按「设置 → 分类规则」匹配分类目录（电影：genres/original_language/production_countries/keywords；剧集：genres/original_language/origin_country/keywords）
   │   · 规则按顺序先匹配先得；字段内逗号=任一命中，跨字段=同时满足，`-值`=排除；无条件规则为兜底
@@ -37,12 +39,17 @@ inbox（递归扫描，跳过 skip_dirs）
   │   重命名伴随文件：字幕语言后缀规范化；音轨/字体同名随行
   ▼
 [7] 写入：确保云盘目录（流转目录/分类?/作品目录…）→ 移动视频与伴随文件 → 重命名
+  │   · 扫描内目录查找缓存 `(父目录, 名称小写) → 目录 id`：每集不再重复 list 分类/作品/季目录；作品目录移动后清空缓存
+  │   · 伴随字幕/音轨及 Fonts 目录字体批量 `move_files`（失败降级逐文件），rename 仅名称变化时执行且 4 并发，伴随记录一次多行 INSERT
+  │   · 文件已在目标目录/名称已一致时跳过对应 move/rename
   │   失败 → 回滚，文件移入 failed/transfer_failed
   ▼
 [8] 重算作品完整度
   │   完整 → 作品目录移到 staging/<分类?>/；不完整 → 移到 incomplete/<分类?>（分类目录为空则直接在流转目录下）
   ▼
 [9] 清理空目录（跳过 root 与 5 个流转目录本身）
+      · 扫描：按需清理——只记录本次移出过文件的源目录，扫描结束沿快照父链逐层向上，每层最多 list 一次，非空立即停止
+      · 手动删除/入库/重匹配/全部重试：底部向上单次 DFS（每个目录只 list 一次），不再对每个目录重复 list
 ```
 
 ## 2. 流转目录
@@ -57,7 +64,7 @@ inbox（递归扫描，跳过 skip_dirs）
 | `library` | 用户在「中转站」确认后移入的媒体库 |
 
 - 不完整的**单部电影**（不属于合集）永远是完整的，直接进入 `staging`。
-- 所有移动操作后执行 `cleanup_empty_dirs`，**永不清理 `root` 和 5 个流转目录本身**。
+- 扫描过程中只对受影响目录按需清理（见 [9]），手动删除/入库/重匹配/全部重试后执行一次 `cleanup_empty_dirs`；**永不清理 `root` 和 5 个流转目录本身**。
 
 ## 3. 目标目录结构（默认模板）
 

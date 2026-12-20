@@ -699,6 +699,7 @@ impl GuangyaManager {
     }
 
     pub async fn wait_task(&self, task_id: &str) -> AppResult<()> {
+        let mut delay = Duration::from_millis(100);
         for _ in 0..60 {
             let data = self
                 .api_data("/nd.bizuserres.s/v1/get_task_status", json!({ "taskId": task_id }))
@@ -711,7 +712,11 @@ impl GuangyaManager {
                         "光鸭异步任务失败 (task {task_id}, status {status})"
                     )))
                 }
-                _ => tokio::time::sleep(Duration::from_millis(300)).await,
+                _ => {
+                    tokio::time::sleep(delay).await;
+                    // 100ms 起逐步退避到 300ms，总等待时长与原固定 300ms × 60 次基本一致
+                    delay = (delay + Duration::from_millis(100)).min(Duration::from_millis(300));
+                }
             }
         }
         Err(AppError::Upstream(format!("光鸭异步任务超时 (task {task_id})")))

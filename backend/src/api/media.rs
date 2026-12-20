@@ -215,11 +215,13 @@ pub async fn rematch(
         req.episode,
     )
     .await?;
+    let _ = pipeline::works::cleanup_flow_dirs(&state).await;
     Ok(Json(json!({ "item": row })))
 }
 
 pub async fn retry(State(state): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
     let row = pipeline::rematch_media(&state, id, false, None, None, None, None).await?;
+    let _ = pipeline::works::cleanup_flow_dirs(&state).await;
     Ok(Json(json!({ "item": row })))
 }
 

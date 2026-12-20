@@ -1,12 +1,56 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::Response;
 use futures::TryStreamExt;
+use once_cell::sync::Lazy;
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+
+/// 探测用签名下载链接短期缓存：一次 ffprobe 会发起多个 Range 请求，避免每次都调用光鸭签名接口。
+const PROBE_URL_TTL: Duration = Duration::from_secs(300);
+const PROBE_URL_CACHE_MAX: usize = 1024;
+
+static PROBE_URL_CACHE: Lazy<Mutex<HashMap<String, (String, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn cached_probe_url(file_id: &str) -> Option<String> {
+    let guard = PROBE_URL_CACHE.lock().ok()?;
+    guard
+        .get(file_id)
+        .filter(|(_, at)| at.elapsed() < PROBE_URL_TTL)
+        .map(|(url, _)| url.clone())
+}
+
+fn store_probe_url(file_id: &str, url: &str) {
+    if let Ok(mut guard) = PROBE_URL_CACHE.lock() {
+        if guard.len() >= PROBE_URL_CACHE_MAX {
+            guard.clear();
+        }
+        guard.insert(file_id.to_string(), (url.to_string(), Instant::now()));
+    }
+}
+
+fn drop_probe_url(file_id: &str) {
+    if let Ok(mut guard) = PROBE_URL_CACHE.lock() {
+        guard.remove(file_id);
+    }
+}
+
+async fn probe_download_url(state: &AppState, file_id: &str) -> AppResult<String> {
+    if let Some(url) = cached_probe_url(file_id) {
+        return Ok(url);
+    }
+    let url = state.guangya.download_url(file_id).await?;
+    store_probe_url(file_id, &url);
+    Ok(url)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ProbeQuery {
@@ -25,20 +69,30 @@ pub async fn probe_stream(
     if q.token != state.probe_token {
         return Err(AppError::Unauthorized("invalid probe token".into()));
     }
-    let url = state.guangya.download_url(&file_id).await?;
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let mut req = state.guangya.download_client().get(&url);
-    if let Some(range) = &range {
-        req = req.header(header::RANGE, range);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AppError::upstream(format!("探测代理请求光鸭 CDN 失败: {e}")))?;
+    let mut attempt = 0;
+    let resp = loop {
+        let url = probe_download_url(&state, &file_id).await?;
+        let mut req = state.guangya.download_client().get(&url);
+        if let Some(range) = &range {
+            req = req.header(header::RANGE, range);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AppError::upstream(format!("探测代理请求光鸭 CDN 失败: {e}")))?;
+        // 签名链接过期/失效时清缓存重新获取一次
+        if matches!(resp.status().as_u16(), 401 | 403 | 410) && attempt == 0 {
+            attempt += 1;
+            drop_probe_url(&file_id);
+            continue;
+        }
+        break resp;
+    };
     let status = resp.status();
 
     let mut out_headers = HeaderMap::new();
@@ -66,4 +120,23 @@ pub async fn probe_stream(
     *res.status_mut() = status;
     *res.headers_mut() = out_headers;
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_url_cache_stores_and_invalidates() {
+        let id = "unit-test-probe-file";
+        drop_probe_url(id);
+        assert!(cached_probe_url(id).is_none());
+        store_probe_url(id, "https://example.invalid/video");
+        assert_eq!(
+            cached_probe_url(id).as_deref(),
+            Some("https://example.invalid/video")
+        );
+        drop_probe_url(id);
+        assert!(cached_probe_url(id).is_none());
+    }
 }
