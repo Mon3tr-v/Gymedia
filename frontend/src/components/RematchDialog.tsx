@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { Film, Loader2, Search, Tv, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useJobs } from "@/lib/jobs";
 import { cn } from "@/lib/utils";
-import type { Candidate, MediaFile } from "@/lib/types";
+import type { Candidate, Job, MediaFile } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -43,6 +44,7 @@ export function RematchDialog({
   const [results, setResults] = useState<Candidate[]>([]);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const { trackJob } = useJobs();
 
   useEffect(() => {
     if (!open || !media) return;
@@ -128,18 +130,14 @@ export function RematchDialog({
     }
     setBusy(true);
     try {
-      const r = await api<{ item: MediaFile }>(`/api/media/${media.id}/rematch`, {
+      const r = await api<{ job: Job }>(`/api/media/${media.id}/rematch`, {
         method: "POST",
         body: { tmdbType, tmdbId: idNum, season: s, episode: e },
       });
-      if (r.item.status === "failed") {
-        toast.error(`重新匹配失败：${r.item.failureReason || "未知原因"}`);
-      } else {
-        toast.success(`已按新的 TMDB 条目重新整理：${r.item.renamedName || r.item.name}`);
-      }
+      trackJob(r.job);
       onDone();
     } catch (err: any) {
-      toast.error(err.message || "重新匹配失败");
+      toast.error(err.message || "提交重新匹配失败");
     } finally {
       setBusy(false);
     }

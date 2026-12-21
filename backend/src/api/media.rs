@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{ActivityLogRow, AlertRow, MediaFileRow, TaskRow};
+use crate::ops;
 use crate::pipeline;
 use crate::settings;
 use crate::state::AppState;
@@ -205,24 +206,136 @@ pub async fn rematch(
     Path(id): Path<i64>,
     Json(req): Json<RematchReq>,
 ) -> AppResult<Json<Value>> {
-    let row = pipeline::rematch_media(
+    let ttype = req.tmdb_type.as_deref().unwrap_or("");
+    let tid = req.tmdb_id.unwrap_or(0);
+    if (ttype != "movie" && ttype != "tv") || tid <= 0 {
+        return Err(AppError::bad("请提供有效的 tmdbType（movie/tv）与 tmdbId"));
+    }
+    let row = pipeline::get_media(&state, id).await?;
+    let (job, created) = ops::create_job(
         &state,
-        id,
-        true,
-        req.tmdb_type.as_deref(),
-        req.tmdb_id,
-        req.season,
-        req.episode,
+        "rematch_media",
+        format!("重新匹配：{}", row.name),
+        1,
+        Some(format!("rematch:{id}")),
+        json!({ "mediaId": id, "name": row.name, "tmdbType": ttype, "tmdbId": tid }),
     )
-    .await?;
-    let _ = pipeline::works::cleanup_flow_dirs(&state).await;
-    Ok(Json(json!({ "item": row })))
+    .await;
+    if created {
+        let st = state.clone();
+        let jid = job.id.clone();
+        let ttype = ttype.to_string();
+        let season = req.season;
+        let episode = req.episode;
+        let file_name = row.name.clone();
+        tokio::spawn(async move {
+            ops::update_job(&st, &jid, |j| j.current = format!("正在重新匹配：{file_name}")).await;
+            let res = pipeline::rematch_media(
+                &st,
+                id,
+                true,
+                Some(ttype.as_str()),
+                Some(tid),
+                season,
+                episode,
+            )
+            .await;
+            finish_media_job(&st, &jid, id, "重新匹配", res).await;
+        });
+    }
+    Ok(Json(json!({ "job": job })))
 }
 
 pub async fn retry(State(state): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
-    let row = pipeline::rematch_media(&state, id, false, None, None, None, None).await?;
-    let _ = pipeline::works::cleanup_flow_dirs(&state).await;
-    Ok(Json(json!({ "item": row })))
+    let row = pipeline::get_media(&state, id).await?;
+    let (job, created) = ops::create_job(
+        &state,
+        "retry_media",
+        format!("重试：{}", row.name),
+        1,
+        Some(format!("retry:{id}")),
+        json!({ "mediaId": id, "name": row.name }),
+    )
+    .await;
+    if created {
+        let st = state.clone();
+        let jid = job.id.clone();
+        let file_name = row.name.clone();
+        tokio::spawn(async move {
+            ops::update_job(&st, &jid, |j| j.current = format!("正在重试：{file_name}")).await;
+            let res = pipeline::rematch_media(&st, id, false, None, None, None, None).await;
+            finish_media_job(&st, &jid, id, "重试", res).await;
+        });
+    }
+    Ok(Json(json!({ "job": job })))
+}
+
+/// 单条重试/重新匹配完成后的统一收尾：清理空目录、更新进度、结束任务并广播事件。
+async fn finish_media_job(
+    state: &AppState,
+    job_id: &str,
+    media_id: i64,
+    verb: &str,
+    result: AppResult<MediaFileRow>,
+) {
+    match result {
+        Ok(row) => {
+            ops::update_job(state, job_id, |j| j.current = "清理空目录…".into()).await;
+            let _ = pipeline::works::cleanup_flow_dirs(state).await;
+            let success = !matches!(row.status.as_str(), "failed" | "pending" | "probing");
+            let result_meta = json!({
+                "mediaId": media_id,
+                "status": row.status,
+                "name": row.name,
+                "renamedName": row.renamed_name,
+                "error": row.failure_reason,
+            });
+            if success {
+                ops::update_job(state, job_id, |j| {
+                    j.processed = 1;
+                    j.succeeded = 1;
+                })
+                .await;
+                let name = row.renamed_name.clone().unwrap_or_else(|| row.name.clone());
+                ops::finish_job(state, job_id, "success", format!("{verb}成功：{name}"), result_meta)
+                    .await;
+            } else {
+                ops::update_job(state, job_id, |j| {
+                    j.processed = 1;
+                    j.failed = 1;
+                })
+                .await;
+                let reason = row
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "未知原因".into());
+                ops::finish_job(
+                    state,
+                    job_id,
+                    "failed",
+                    format!("{verb}失败：{reason}"),
+                    result_meta,
+                )
+                .await;
+            }
+        }
+        Err(e) => {
+            ops::update_job(state, job_id, |j| {
+                j.processed = 1;
+                j.failed = 1;
+            })
+            .await;
+            let reason = e.to_string();
+            ops::finish_job(
+                state,
+                job_id,
+                "failed",
+                format!("{verb}失败：{reason}"),
+                json!({ "mediaId": media_id, "error": reason }),
+            )
+            .await;
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,26 +344,84 @@ pub struct DeleteMediaQuery {
     pub delete_files: Option<bool>,
 }
 
-/// 删除失败项记录；`?deleteFiles=true` 时同时删除云盘上的失败文件及关联伴随文件。
+/// 删除失败项记录（后台任务）；`?deleteFiles=true` 时同时删除云盘上的失败文件及关联伴随文件。
 pub async fn delete_media(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(q): Query<DeleteMediaQuery>,
 ) -> AppResult<Json<Value>> {
-    let res = crate::pipeline::works::delete_failed_media(&state, id, q.delete_files.unwrap_or(false)).await?;
-    Ok(Json(res))
+    let delete_files = q.delete_files.unwrap_or(false);
+    let row = pipeline::get_media(&state, id).await?;
+    if row.status != "failed" {
+        return Err(AppError::bad("仅失败项支持删除记录"));
+    }
+    let title = if delete_files {
+        format!("删除失败项（含云盘文件）：{}", row.name)
+    } else {
+        format!("删除失败项：{}", row.name)
+    };
+    let (job, created) = ops::create_job(
+        &state,
+        "delete_media",
+        title,
+        1,
+        Some(format!("delete_media:{id}")),
+        json!({ "mediaId": id, "name": row.name, "deleteFiles": delete_files }),
+    )
+    .await;
+    if created {
+        let st = state.clone();
+        let jid = job.id.clone();
+        let file_name = row.name.clone();
+        tokio::spawn(async move {
+            ops::update_job(&st, &jid, |j| {
+                j.current = if delete_files {
+                    format!("正在删除云盘文件及关联字幕：{file_name}")
+                } else {
+                    format!("正在删除失败项记录：{file_name}")
+                };
+            })
+            .await;
+            match crate::pipeline::works::delete_failed_media(&st, id, delete_files).await {
+                Ok(res) => {
+                    ops::update_job(&st, &jid, |j| {
+                        j.processed = 1;
+                        j.succeeded = 1;
+                    })
+                    .await;
+                    let msg = if delete_files {
+                        "已删除失败项（含云盘文件）"
+                    } else {
+                        "已删除失败项"
+                    };
+                    ops::finish_job(&st, &jid, "success", msg.into(), res).await;
+                }
+                Err(e) => {
+                    ops::update_job(&st, &jid, |j| {
+                        j.processed = 1;
+                        j.failed = 1;
+                    })
+                    .await;
+                    let reason = e.to_string();
+                    ops::finish_job(
+                        &st,
+                        &jid,
+                        "failed",
+                        format!("删除失败项失败：{reason}"),
+                        json!({ "mediaId": id, "error": reason }),
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+    Ok(Json(json!({ "job": job })))
 }
 
-/// 启动失败项「全部重试」后台任务；同一时刻只允许一个任务。
+/// 启动失败项「全部重试」后台任务；同一时刻只允许一个任务（运行中返回已有任务）。
 pub async fn retry_all_failed(State(state): State<AppState>) -> AppResult<Json<Value>> {
-    let progress = pipeline::start_retry_all_failed(state).await?;
-    Ok(Json(json!({ "retry": progress })))
-}
-
-/// 查询失败项「全部重试」进度（Failed 页轮询 / 重新打开页面时恢复按钮状态）。
-pub async fn retry_all_failed_status(State(state): State<AppState>) -> Json<Value> {
-    let progress = state.retry_batch.snapshot().await;
-    Json(json!({ "retry": progress }))
+    let job = pipeline::start_retry_all_failed(state).await?;
+    Ok(Json(json!({ "job": job })))
 }
 
 #[derive(Debug, Deserialize)]

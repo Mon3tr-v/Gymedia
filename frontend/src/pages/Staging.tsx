@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCheck, Eye, Loader2, PackageCheck, RefreshCw, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CheckCheck, Eye, PackageCheck, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useAppEvents } from "@/lib/sse";
-import type { Work } from "@/lib/types";
+import { isJobFinal, useJobs } from "@/lib/jobs";
+import type { Job, Work } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Loading } from "@/components/Loading";
@@ -17,7 +18,28 @@ export default function Staging() {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Work | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { jobs, trackJob } = useJobs();
+  const confirmRunning = jobs.some(
+    (j) => j.status === "running" && (j.kind === "confirm_work" || j.kind === "confirm_works"),
+  );
+  // 正在后台确认入库/删除的作品立即从列表隐藏，避免期间 SSE 刷新导致卡片闪烁重现
+  const pendingWorkIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const j of jobs) {
+      if (j.status !== "running") continue;
+      if ((j.kind === "confirm_work" || j.kind === "delete_work") && typeof j.meta?.workId === "number") {
+        ids.add(j.meta.workId);
+      }
+      if (j.kind === "confirm_works" && Array.isArray(j.meta?.ids)) {
+        for (const id of j.meta.ids) if (typeof id === "number") ids.add(id);
+      }
+    }
+    return ids;
+  }, [jobs]);
+  const displayItems = useMemo(
+    () => items.filter((w) => !pendingWorkIds.has(w.id)),
+    [items, pendingWorkIds],
+  );
   const timer = useRef<number | undefined>(undefined);
 
   const load = useCallback(async (silent = false) => {
@@ -38,7 +60,18 @@ export default function Staging() {
   }, [load]);
 
   useAppEvents((ev) => {
-    if (ev.type !== "work") return;
+    if (ev.type === "job" && isJobFinal(ev.payload)) {
+      const j = ev.payload as Job;
+      if ((j.kind === "confirm_work" || j.kind === "delete_work") && typeof j.meta?.workId === "number") {
+        setItems((prev) => prev.filter((w) => w.id !== j.meta.workId));
+      }
+      if (j.kind === "confirm_works" && Array.isArray(j.result?.succeeded)) {
+        const done = new Set<number>(j.result.succeeded.map((x: any) => x.id));
+        setItems((prev) => prev.filter((w) => !done.has(w.id)));
+      }
+    }
+    const jobFinished = ev.type === "job" && isJobFinal(ev.payload);
+    if (ev.type !== "work" && !jobFinished) return;
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => load(true), 400);
   });
@@ -53,25 +86,26 @@ export default function Staging() {
   };
 
   const toggleAll = () => {
-    setSelected((prev) => (prev.size === items.length ? new Set() : new Set(items.map((w) => w.id))));
+    setSelected((prev) =>
+      prev.size === displayItems.length ? new Set() : new Set(displayItems.map((w) => w.id)),
+    );
   };
 
   const confirmBatch = async () => {
-    if (selected.size === 0) return;
-    setBusy(true);
+    if (selected.size === 0 || confirmRunning) return;
+    const ids = Array.from(selected);
+    const idSet = new Set(ids);
     try {
-      const r = await api<{ succeeded: number[]; failed: { id: number; message: string }[] }>("/api/works/confirm", {
+      const r = await api<{ job: Job }>("/api/works/confirm", {
         method: "POST",
-        body: { ids: Array.from(selected) },
+        body: { ids },
       });
-      if (r.succeeded.length > 0) toast.success(`已确认入库 ${r.succeeded.length} 个作品`);
-      if (r.failed.length > 0) toast.error(`${r.failed.length} 个作品入库失败：${r.failed[0].message}`);
+      trackJob(r.job);
+      // 立即从当前列表移除选中项（后台完成后 SSE 会再次校准；失败时会自动恢复）
+      setItems((prev) => prev.filter((w) => !idSet.has(w.id)));
       setSelected(new Set());
-      load();
     } catch (e: any) {
-      toast.error(e.message || "批量入库失败");
-    } finally {
-      setBusy(false);
+      toast.error(e.message || "提交批量入库失败");
     }
   };
 
@@ -82,16 +116,16 @@ export default function Staging() {
           <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
             <PackageCheck className="h-5 w-5 text-indigo-500" /> 中转站
             <span className="rounded-full bg-indigo-100/80 px-2 py-0.5 text-xs font-medium text-indigo-700">
-              {items.length} 个作品
+              {displayItems.length} 个作品
             </span>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="ghost" size="sm" onClick={toggleAll} disabled={items.length === 0}>
-            <CheckCheck /> {selected.size === items.length && items.length > 0 ? "取消全选" : "全选"}
+          <Button variant="ghost" size="sm" onClick={toggleAll} disabled={displayItems.length === 0}>
+            <CheckCheck /> {selected.size === displayItems.length && displayItems.length > 0 ? "取消全选" : "全选"}
           </Button>
-          <Button variant="gradient" onClick={confirmBatch} disabled={selected.size === 0 || busy}>
-            {busy ? <Loader2 className="animate-spin" /> : <PackageCheck />}
+          <Button variant="gradient" onClick={confirmBatch} disabled={selected.size === 0 || confirmRunning}>
+            <PackageCheck />
             确认入库{selected.size > 0 ? `（${selected.size}）` : ""}
           </Button>
           <Button variant="outline" size="icon" onClick={() => load()} title="刷新">
@@ -102,14 +136,14 @@ export default function Staging() {
 
       {loading ? (
         <Loading className="min-h-[55vh]" />
-      ) : items.length === 0 ? (
+      ) : displayItems.length === 0 ? (
         <Card className="px-6 py-14 text-center">
           <PackageCheck className="mx-auto h-10 w-10 text-slate-300" />
           <div className="mt-3 text-sm font-medium text-slate-600">中转站是空的</div>
         </Card>
       ) : (
         <div className="grid gap-6">
-          {items.map((w) => (
+          {displayItems.map((w) => (
             <WorkCard
               key={w.id}
               work={w}
@@ -153,10 +187,18 @@ export default function Staging() {
         deleteFilesLabel="同时删除云盘上的作品目录与全部文件"
         onConfirm={async (del) => {
           if (!deleteTarget) return;
-          await api(`/api/works/${deleteTarget.id}?deleteFiles=${del ? "true" : "false"}`, { method: "DELETE" });
-          toast.success(del ? `已删除《${deleteTarget.title}》（含云盘文件）` : `已删除《${deleteTarget.title}》`);
-          setDetailId((cur) => (cur === deleteTarget.id ? null : cur));
-          await load(true);
+          const target = deleteTarget;
+          const r = await api<{ job: Job }>(`/api/works/${target.id}?deleteFiles=${del ? "true" : "false"}`, {
+            method: "DELETE",
+          });
+          trackJob(r.job);
+          setItems((prev) => prev.filter((w) => w.id !== target.id));
+          setSelected((prev) => {
+            const next = new Set(prev);
+            next.delete(target.id);
+            return next;
+          });
+          setDetailId((cur) => (cur === target.id ? null : cur));
         }}
       />
     </div>

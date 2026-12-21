@@ -79,13 +79,14 @@
 | POST | `/api/scan/start` | 启动扫描（已有 running 时 409）；返回 `{task}` |
 | GET | `/api/tasks?limit=15` | `{tasks:[TaskRow]}` |
 | GET | `/api/tasks/{id}` | `{task}` |
+| GET | `/api/jobs?active=&limit=30` | 通用后台操作任务列表（新→旧，内存保留最近 40 条）；`active=true` 仅返回运行中任务，`limit` 默认 30、上限 100；返回 `{jobs:[Job]}`，`Job = {id, kind, title, status, total, processed, succeeded, failed, current, message, createdAt, startedAt, finishedAt, result, meta}`，`status` 为 `running/success/failed/partial`，`kind` 取值 `confirm_work / confirm_works / delete_work / refresh_works / retry_media / rematch_media / delete_media / retry_all_failed / ignore_item / ignore_season` |
+| GET | `/api/jobs/{id}` | 查询单个后台任务 `{job}`；不存在 404 |
 | GET | `/api/media?status=failed&page=1&pageSize=20` | `status` 默认 `failed`，可传 `all`；返回 `{items:[MediaFile], total, page, pageSize}` |
 | GET | `/api/tmdb/search?type=movie\|tv&query=关键词&year=` | 受保护的 TMDB 关键词搜索（供重匹配弹窗使用，走已配置的 TMDB Key 与代理）；`type` 默认 `movie`，`year` 可选；返回 `{results:[Candidate]}`，按「标题相似度 + 年份」排序（≤8 条），`Candidate = {tmdbType, tmdbId, title, originalTitle, year, overview, posterPath, score}`；评分除主标题与原名外，最高分低于 0.9 时还会补查 TMDB 别名（alternative_titles）与多语言译名（translations）重新打分；空关键词返回 400 |
-| POST | `/api/media/{id}/rematch` | body `{tmdbType:"movie"\|"tv", tmdbId, season?, episode?}`；手动强制重匹配：**对失败文件与已归位文件（incomplete/staged/library）都可用**。电影只需 TMDB ID；剧集必须提供 `season` 与 `episode`（未传时回退到原始文件名解析结果，仍缺失则 400），特别篇季号为 0。先校验 TMDB 实体可获取，再解除与旧作品的关联（旧作品无剩余文件时删除，空目录随后清理）、清空旧伴随文件记录，然后复用已保存的真实探测结果与原始文件名解析结果重新命名、移动并重新判定完整度。返回 `{item}`（`item.status=="failed"` 表示新匹配仍失败，此时文件位于 failed 目录） |
-| POST | `/api/media/{id}/retry` | 重试失败文件：保留之前的强制匹配选择（如 `forced=true` 则沿用上次 TMDB 类型/ID/季集），否则重新解析与搜索；返回 `{item}` |
-| DELETE | `/api/media/{id}?deleteFiles=true\|false` | 删除**失败项**记录（仅 `status='failed'`，否则 400）：清理该媒体文件记录与伴随文件记录；`deleteFiles=true` 时先逐个删除云盘上的失败文件及关联伴随文件（云端已不存在视为成功，其他失败中止且不删记录）。返回 `{ok, mediaId, deleteFiles, cloudTargets}` |
-| POST | `/api/media/retry-failed` | 启动失败项「全部重试」后台任务：按当前 `status='failed'` 快照逐个调用重试逻辑（保留强制匹配选择，否则重新解析并搜索 TMDB）；同一时刻只允许一个任务（运行中 409），没有失败项返回 400；立即返回 `{retry: RetryBatchProgress}` |
-| GET | `/api/media/retry-failed` | 查询全部重试任务进度：`{retry:{running,total,processed,succeeded,failed,current,startedAt,finishedAt}}`；完成后 `running=false` 并保留最近一次统计，供 Failed 页轮询/恢复按钮状态 |
+| POST | `/api/media/{id}/rematch` | body `{tmdbType:"movie"\|"tv", tmdbId, season?, episode?}`；手动强制重匹配：**对失败文件与已归位文件（incomplete/staged/library）都可用**。接口立即校验基础参数（类型/ID，非法 400）并创建后台任务返回 `{job}`（同一文件已有运行中的重匹配任务时复用该任务）。后台流程：校验 TMDB 实体可获取 → 解除与旧作品的关联（旧作品无剩余文件时删除，空目录随后清理）并清空旧伴随文件记录 → 复用已保存的真实探测结果与原始文件名解析结果重新命名、移动、重新判定完整度 → 清理空目录。任务 `result` 含 `{mediaId, status, name, renamedName, error}`；若新匹配仍失败（`status=failed`），任务状态为 `failed`，文件位于 failed 目录 |
+| POST | `/api/media/{id}/retry` | 重试失败文件：立即创建后台任务返回 `{job}`（同一文件已有运行中的重试任务时复用）；保留之前的强制匹配选择（如 `forced=true` 则沿用上次 TMDB 类型/ID/季集），否则重新解析与搜索；完成后清理空目录，`result` 含 `mediaId/status/name/renamedName/error` |
+| DELETE | `/api/media/{id}?deleteFiles=true\|false` | 删除**失败项**记录：仅 `status=failed` 否则立即 400；立即创建后台任务返回 `{job}`。后台清理该媒体文件记录与伴随文件记录；`deleteFiles=true` 时先逐个删除云盘上的失败文件及关联伴随文件（云端已不存在视为成功，其他失败中止且不删记录），`result` 为 `{ok, mediaId, deleteFiles, cloudTargets}` |
+| POST | `/api/media/retry-failed` | 启动失败项「全部重试」后台任务：按当前 `status=failed` 快照逐个重试（保留强制匹配选择，否则重新解析并搜索 TMDB）；同一时刻只允许一个任务（运行中再次调用返回已有 `{job}`），没有失败项返回 400；立即返回 `{job}`，完成后清理空目录 |
 | GET | `/api/alerts?unreadOnly=false` | `{alerts, unread}` |
 | POST | `/api/alerts/{id}/read` | 标记已读 |
 | POST | `/api/alerts/read-all` | 全部已读 |
@@ -96,22 +97,23 @@
 |---|---|---|
 | GET | `/api/works?status=staged&kind=&q=` | 列表，每项为作品字段 + `stats` + `missingPreview`；`status` 缺省或 `all` 表示不过滤 |
 | GET | `/api/works/{id}` | 作品详情：作品字段（含 `category` 分类目录名）+ `stats` + `items[]` + `files[]`（关联媒体文件：`originalName` 原始文件名、`renamedName`/`name` 当前文件名、`tmdbType/tmdbId/seasonNumber/episodeNumber`、大小等，用于展示与重匹配） |
-| DELETE | `/api/works/{id}?deleteFiles=true\|false` | 删除作品记录：删除作品、work_items、媒体文件映射、伴随文件记录（提醒随作品级联删除）；`deleteFiles=true` 时先删除云盘上的作品目录（无目录 ID 时删除各媒体/伴随云文件；云端 143/149 文件不存在/已删除视为已清理，其他错误中止且不删记录），删除后清理空目录并后台触发一次 STRM 同步（清理本地 .strm 及 NFO/图片等元数据）。返回 `{ok, workId, deleteFiles, mediaRecords, cloudTargets, strmSyncStarted}` |
-| POST | `/api/works/{id}/confirm` | 中转站确认入库（仅 `staged` 可确认，否则 409）；返回最新详情。若已开启 `strm.autoSyncLibrary` 且配置了源目录与外部访问地址，入库后后台自动触发一次 STRM 同步（同步内容跟随字幕/字体/音轨/NFO 开关） |
-| POST | `/api/works/confirm` | body `{ids:[]}` 批量确认；返回 `{succeeded:[], failed:[{id,message}]}` |
-| POST | `/api/works/{id}/items/{itemId}/ignore` | body `{ignored: bool}`；切换单条目忽略并重算完整度；返回最新详情 |
-| POST | `/api/works/{id}/seasons/{season}/ignore` | body `{ignored: bool}`；批量忽略/取消忽略该季所有**缺失**集；返回最新详情 |
-| POST | `/api/works/refresh` | 手动触发全部非 library 作品的 TMDB 同步；返回 `{checked, changed}` |
+| DELETE | `/api/works/{id}?deleteFiles=true\|false` | 删除作品记录（后台任务，立即返回 `{job}`）：后台删除作品、work_items、媒体文件映射、伴随文件记录（提醒随作品级联删除）；`deleteFiles=true` 时先删除云盘上的作品目录（无目录 ID 时删除各媒体/伴随云文件；云端 143/149 不存在视为已清理，其他错误中止且不删记录），删除后清理空目录并后台触发一次 STRM 同步（清理本地 .strm 及 NFO/图片等元数据）。任务 `result` 为 `{ok, workId, deleteFiles, mediaRecords, cloudTargets, strmSyncStarted}` |
+| POST | `/api/works/{id}/confirm` | 中转站确认入库（仅 `staged` 可确认，否则立即 409）；立即创建后台任务返回 `{job}`（同作品已有运行中任务时复用）。后台把作品目录移入媒体库、更新状态并清理空目录；若开启 `strm.autoSyncLibrary` 且配置了源目录与外部访问地址，还会后台触发一次 STRM 同步（同步内容跟随字幕/字体/音轨/NFO 开关） |
+| POST | `/api/works/confirm` | body `{ids:[]}` 批量确认入库；立即创建后台任务返回 `{job}`（总数为去重后的作品数，逐作品串行执行）。完成时 `result = {succeeded:[{id,title}], failed:[{id,title,message}]}`，部分失败时任务状态 `partial` |
+| POST | `/api/works/{id}/items/{itemId}/ignore` | body `{ignored: bool}`；切换单条目忽略并重算完整度，立即返回后台任务 `{job}`（`meta={workId,itemId,ignored}`）；后台完成状态同步与可能的位置移动 |
+| POST | `/api/works/{id}/seasons/{season}/ignore` | body `{ignored: bool}`；批量忽略/取消忽略该季所有**缺失**集，立即返回后台任务 `{job}`（`meta={workId,season,ignored}`） |
+| POST | `/api/works/refresh` | 手动触发全部非 library 作品的 TMDB 同步（后台任务，立即返回 `{job}`；全局同键任务复用）；后台逐个检查并更新条目/提醒/位置，完成时 `result = {checked, changed, failed}` |
 
 ## 8. SSE
 
 `GET /api/events?token=<JWT>` → `text/event-stream`，每条 `data:` 为：
 
 ```json
-{ "type": "task|work|alert|log|guangya", "payload": { ... }, "ts": 1765880000000 }
+{ "type": "task|job|work|alert|log|guangya|notify", "payload": { ... }, "ts": 1765880000000 }
 ```
 
 - `task` 的 payload 同 `TaskRow`；
+- `job` 的 payload 同 `Job`（通用后台任务）：创建、每次进度更新与结束时推送；前端右下角悬浮进度与各页面列表刷新据此驱动；
 - `work` 的 payload：`{id, kind, title, status, needsAttention, stats}`；
 - `alert` 的 payload：`{id, kind, workId, title, message}`；
 - `log` 的 payload：`{level, category, message, meta, ts}`；

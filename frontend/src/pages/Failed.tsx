@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Loader2, RefreshCw, RotateCcw, SearchCheck, Trash2, TriangleAlert, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useAppEvents } from "@/lib/sse";
+import { isJobFinal, useJobs } from "@/lib/jobs";
 import { formatBytes, formatTime } from "@/lib/utils";
-import type { MediaFile } from "@/lib/types";
+import type { Job, MediaFile } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -36,27 +38,24 @@ function codeVariant(code?: string | null): "danger" | "warning" | "secondary" {
   return "secondary";
 }
 
-interface RetryBatchProgress {
-  running: boolean;
-  total: number;
-  processed: number;
-  succeeded: number;
-  failed: number;
-  current?: string;
-  startedAt?: string;
-  finishedAt?: string;
-}
-
 export default function Failed() {
   const [items, setItems] = useState<MediaFile[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
-  const [batch, setBatch] = useState<RetryBatchProgress | null>(null);
   const [startingBatch, setStartingBatch] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<MediaFile | null>(null);
-  const batchRunning = !!batch?.running;
+  const { jobs, trackJob } = useJobs();
+  const retryAllJob = jobs.find((j) => j.status === "running" && j.kind === "retry_all_failed");
+  const retryAllRunning = !!retryAllJob;
+  const mediaPending = (id: number) =>
+    jobs.some(
+      (j) =>
+        j.status === "running" &&
+        j.meta?.mediaId === id &&
+        ["retry_media", "rematch_media", "delete_media"].includes(j.kind),
+    );
 
   const [target, setTarget] = useState<MediaFile | null>(null);
   const [tmdbType, setTmdbType] = useState("movie");
@@ -70,73 +69,37 @@ export default function Failed() {
       const r = await api<{ items: MediaFile[]; total: number }>(`/api/media?status=failed&page=${p}&pageSize=20`);
       setItems(r.items || []);
       setTotal(r.total || 0);
-    } catch (e: any) {
-      if (!silent) toast.error(e.message || "加载失败文件列表出错");
-    } finally {
       if (!silent) setLoading(false);
+    } catch (e: any) {
+      if (!silent) {
+        toast.error(e.message || "加载失败文件列表出错");
+        setLoading(false);
+      }
     }
   }, [page]);
 
   useEffect(() => {
     load(page);
-  }, [load, page]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page]);
 
-  // 进入页面时同步「全部重试」任务状态（若后台正在重试，恢复按钮进度与轮询）
-  useEffect(() => {
-    let alive = true;
-    api<{ retry: RetryBatchProgress }>("/api/media/retry-failed")
-      .then((r) => {
-        if (alive && r.retry) setBatch(r.retry);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  // 全部重试运行中：轮询进度并静默刷新失败列表（卡片处理完即从列表消失）
-  useEffect(() => {
-    if (!batchRunning) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const r = await api<{ retry: RetryBatchProgress }>("/api/media/retry-failed");
-        if (cancelled) return;
-        const next = r.retry;
-        setBatch(next);
-        if (next.running) {
-          timer = window.setTimeout(poll, 800);
-        } else {
-          if (next.failed > 0) {
-            toast.error(`全部重试完成：成功 ${next.succeeded} 个，仍失败 ${next.failed} 个`);
-          } else {
-            toast.success(`全部重试成功：${next.succeeded} 个`);
-          }
-          await load(page, true);
-        }
-      } catch {
-        if (!cancelled) timer = window.setTimeout(poll, 1500);
+  useAppEvents((ev) => {
+    if (ev.type === "job" && isJobFinal(ev.payload)) {
+      const kind = ev.payload.kind;
+      if (["retry_media", "rematch_media", "delete_media", "retry_all_failed"].includes(kind)) {
+        load(page, true);
       }
-    };
-    timer = window.setTimeout(poll, 400);
-    const listTicker = window.setInterval(() => {
+    } else if (ev.type === "work") {
       load(page, true);
-    }, 1500);
-    return () => {
-      cancelled = true;
-      if (timer) window.clearTimeout(timer);
-      window.clearInterval(listTicker);
-    };
-  }, [batchRunning, load, page]);
+    }
+  });
 
   const retryAll = async () => {
-    if (batchRunning || startingBatch || total === 0) return;
+    if (retryAllRunning || startingBatch || total === 0) return;
     setStartingBatch(true);
     try {
-      const r = await api<{ retry: RetryBatchProgress }>("/api/media/retry-failed", { method: "POST" });
-      setBatch(r.retry);
-      toast(`开始重试全部 ${r.retry.total} 个失败项…`);
+      const r = await api<{ job: Job }>("/api/media/retry-failed", { method: "POST" });
+      trackJob(r.job);
     } catch (e: any) {
       toast.error(e.message || "启动全部重试失败");
     } finally {
@@ -145,14 +108,13 @@ export default function Failed() {
   };
 
   const retry = async (m: MediaFile) => {
+    if (busyId !== null || mediaPending(m.id) || retryAllRunning) return;
     setBusyId(m.id);
     try {
-      const r = await api<{ item: MediaFile }>(`/api/media/${m.id}/retry`, { method: "POST" });
-      if (r.item.status === "failed") toast.error(`重试仍然失败：${r.item.failureReason || "未知原因"}`);
-      else toast.success(`《${m.name}》处理成功`);
-      load(page);
+      const r = await api<{ job: Job }>(`/api/media/${m.id}/retry`, { method: "POST" });
+      trackJob(r.job);
     } catch (e: any) {
-      toast.error(e.message || "重试失败");
+      toast.error(e.message || "提交重试失败");
     } finally {
       setBusyId(null);
     }
@@ -173,12 +135,13 @@ export default function Failed() {
       toast.error("请输入有效的 TMDB ID（纯数字）");
       return;
     }
-    if (tmdbType === "tv" && (!episode || Number.isNaN(Number(episode)))) {
-      toast.error("剧集需要填写集号（如文件名本身可解析出集号可留空）");
+    if (tmdbType === "tv" && (!season || Number.isNaN(Number(season)) || !episode || Number.isNaN(Number(episode)))) {
+      toast.error("剧集重匹配需要填写季号和集号（特别篇季号填 0）");
+      return;
     }
     setBusyId(target.id);
     try {
-      const r = await api<{ item: MediaFile }>(`/api/media/${target.id}/rematch`, {
+      const r = await api<{ job: Job }>(`/api/media/${target.id}/rematch`, {
         method: "POST",
         body: {
           tmdbType,
@@ -187,15 +150,10 @@ export default function Failed() {
           episode: episode.trim() ? Number(episode) : null,
         },
       });
-      if (r.item.status === "failed") {
-        toast.error(`重新匹配失败：${r.item.failureReason || "未知原因"}`);
-      } else {
-        toast.success(`《${target.name}》已重新处理并归位`);
-        setTarget(null);
-      }
-      load(page);
+      trackJob(r.job);
+      setTarget(null);
     } catch (e: any) {
-      toast.error(e.message || "重新匹配失败");
+      toast.error(e.message || "提交重新匹配失败");
     } finally {
       setBusyId(null);
     }
@@ -216,14 +174,14 @@ export default function Failed() {
           <Button
             variant="gradient"
             onClick={retryAll}
-            disabled={batchRunning || startingBatch || loading || total === 0}
-            title={batchRunning && batch?.current ? `正在重试：${batch.current}` : undefined}
+            disabled={retryAllRunning || startingBatch || loading || total === 0}
+            title={retryAllJob?.current ? `正在重试：${retryAllJob.current}` : undefined}
           >
-            {batchRunning || startingBatch ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-            {batchRunning && batch
-              ? `重试中 ${batch.processed}/${batch.total}`
+            {retryAllRunning || startingBatch ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+            {retryAllJob
+              ? `重试中 ${retryAllJob.processed}/${retryAllJob.total}`
               : startingBatch
-                ? "正在开始…"
+                ? "正在提交…"
                 : "全部重试"}
           </Button>
           <Button variant="outline" onClick={() => load(page)} disabled={loading}>
@@ -290,15 +248,15 @@ export default function Failed() {
                     size="sm"
                     variant="outline"
                     onClick={() => retry(m)}
-                    disabled={busyId === m.id || batchRunning}
+                    disabled={busyId !== null || mediaPending(m.id) || retryAllRunning}
                   >
-                    {busyId === m.id ? <Loader2 className="animate-spin" /> : <RotateCcw />} 重试
+                    {busyId === m.id || mediaPending(m.id) ? <Loader2 className="animate-spin" /> : <RotateCcw />} 重试
                   </Button>
                   <Button
                     size="sm"
                     variant="gradient"
                     onClick={() => openRematch(m)}
-                    disabled={busyId === m.id || batchRunning}
+                    disabled={busyId !== null || mediaPending(m.id) || retryAllRunning}
                   >
                     <Wand2 /> 手动匹配
                   </Button>
@@ -307,7 +265,7 @@ export default function Failed() {
                     variant="outline"
                     className="text-rose-600 hover:bg-rose-50/70"
                     onClick={() => setDeleteTarget(m)}
-                    disabled={busyId === m.id || batchRunning}
+                    disabled={busyId !== null || mediaPending(m.id) || retryAllRunning}
                   >
                     <Trash2 /> 删除
                   </Button>
@@ -341,9 +299,13 @@ export default function Failed() {
         deleteFilesLabel="同时删除云盘上的文件及关联字幕"
         onConfirm={async (del) => {
           if (!deleteTarget) return;
-          await api(`/api/media/${deleteTarget.id}?deleteFiles=${del ? "true" : "false"}`, { method: "DELETE" });
-          toast.success(del ? "已删除失败项（含云盘文件）" : "已删除失败项");
-          await load(page, true);
+          const target = deleteTarget;
+          const r = await api<{ job: Job }>(`/api/media/${target.id}?deleteFiles=${del ? "true" : "false"}`, {
+            method: "DELETE",
+          });
+          trackJob(r.job);
+          setItems((prev) => prev.filter((x) => x.id !== target.id));
+          setTotal((t) => Math.max(0, t - 1));
         }}
       />
 
@@ -396,7 +358,7 @@ export default function Failed() {
             <Button variant="ghost" onClick={() => setTarget(null)}>
               取消
             </Button>
-            <Button variant="gradient" onClick={submitRematch} disabled={target !== null && busyId === target.id}>
+            <Button variant="gradient" onClick={submitRematch} disabled={target !== null && (busyId === target.id || mediaPending(target.id))}>
               {target !== null && busyId === target.id ? <Loader2 className="animate-spin" /> : <Wand2 />}
               重新处理
             </Button>

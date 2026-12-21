@@ -11,6 +11,7 @@ mod jobs;
 mod media;
 mod miaochuan;
 mod models;
+mod ops;
 mod pipeline;
 mod settings;
 mod state;
@@ -75,7 +76,7 @@ async fn main() {
         probe_base_url: format!("http://127.0.0.1:{local_port}"),
         strm_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         miaochuan: Arc::new(miaochuan::MiaochuanRuntime::default()),
-        retry_batch: Arc::new(pipeline::RetryBatchState::default()),
+        ops: Arc::new(ops::OperationManager::new()),
     };
 
     // Built-in Emby reverse proxy (302 direct playback) on its own port.

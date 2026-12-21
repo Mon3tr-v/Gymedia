@@ -1856,35 +1856,9 @@ pub async fn rematch_media(
     get_media(state, media_id).await
 }
 
-/// 「全部重试」任务进度（供 Failed 页轮询）。
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetryBatchProgress {
-    pub running: bool,
-    pub total: i64,
-    pub processed: i64,
-    pub succeeded: i64,
-    pub failed: i64,
-    pub current: String,
-    pub started_at: String,
-    pub finished_at: String,
-}
-
-/// 失败项「全部重试」后台任务状态（单实例内存态，同一时刻只允许一个任务）。
-#[derive(Default)]
-pub struct RetryBatchState {
-    inner: tokio::sync::Mutex<RetryBatchProgress>,
-}
-
-impl RetryBatchState {
-    pub async fn snapshot(&self) -> RetryBatchProgress {
-        self.inner.lock().await.clone()
-    }
-}
-
-/// 启动「全部重试」：对当前 status='failed' 的全部媒体文件逐个重试（后台执行，进度可轮询）。
+/// 启动「全部重试」：对当前 status='failed' 的全部媒体文件逐个重试（后台任务，进度供前端右下角悬浮展示）。
 /// 重试逻辑与单条「重试」一致（保留之前的强制匹配选择，否则重新解析并搜索 TMDB）。
-pub async fn start_retry_all_failed(state: AppState) -> AppResult<RetryBatchProgress> {
+pub async fn start_retry_all_failed(state: AppState) -> AppResult<crate::ops::JobView> {
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM media_files WHERE status = 'failed' ORDER BY updated_at DESC, id DESC",
     )
@@ -1893,29 +1867,28 @@ pub async fn start_retry_all_failed(state: AppState) -> AppResult<RetryBatchProg
     if ids.is_empty() {
         return Err(AppError::bad("当前没有失败项"));
     }
-    let mut guard = state.retry_batch.inner.lock().await;
-    if guard.running {
-        return Err(AppError::conflict("全部重试任务正在进行中，请稍候"));
+    let total = ids.len() as i64;
+    let (job, created) = crate::ops::create_job(
+        &state,
+        "retry_all_failed",
+        format!("全部重试（{total} 个失败项）"),
+        total,
+        Some("retry_all_failed".into()),
+        json!({ "count": total }),
+    )
+    .await;
+    if created {
+        let st = state.clone();
+        let jid = job.id.clone();
+        tokio::spawn(async move {
+            run_retry_all_failed(st, jid, ids).await;
+        });
     }
-    *guard = RetryBatchProgress {
-        running: true,
-        total: ids.len() as i64,
-        processed: 0,
-        succeeded: 0,
-        failed: 0,
-        current: String::new(),
-        started_at: Utc::now().to_rfc3339(),
-        finished_at: String::new(),
-    };
-    let snapshot = guard.clone();
-    drop(guard);
-    tokio::spawn(async move {
-        run_retry_all_failed(state, ids).await;
-    });
-    Ok(snapshot)
+    Ok(job)
 }
 
-async fn run_retry_all_failed(state: AppState, ids: Vec<i64>) {
+async fn run_retry_all_failed(state: AppState, job_id: String, ids: Vec<i64>) {
+    let total = ids.len() as i64;
     let mut processed: i64 = 0;
     let mut succeeded: i64 = 0;
     let mut failed: i64 = 0;
@@ -1928,7 +1901,7 @@ async fn run_retry_all_failed(state: AppState, ids: Vec<i64>) {
             .flatten()
             .unwrap_or_default();
         if !name.is_empty() {
-            state.retry_batch.inner.lock().await.current = name;
+            crate::ops::update_job(&state, &job_id, |j| j.current = name.clone()).await;
         }
         let status: Option<String> = sqlx::query_scalar::<_, String>(
             "SELECT status FROM media_files WHERE id = $1",
@@ -1974,41 +1947,33 @@ async fn run_retry_all_failed(state: AppState, ids: Vec<i64>) {
             }
         }
         processed += 1;
-        let mut g = state.retry_batch.inner.lock().await;
-        g.processed = processed;
-        g.succeeded = succeeded;
-        g.failed = failed;
-        g.current.clear();
+        crate::ops::update_job(&state, &job_id, |j| {
+            j.processed = processed;
+            j.succeeded = succeeded;
+            j.failed = failed;
+            j.current.clear();
+        })
+        .await;
     }
+    crate::ops::update_job(&state, &job_id, |j| j.current = "清理空目录…".into()).await;
     let _ = works::cleanup_flow_dirs(&state).await;
+    let status = crate::ops::final_status(succeeded, failed);
     let msg = format!("全部重试完成：成功 {succeeded}，仍失败 {failed}");
-    {
-        let mut g = state.retry_batch.inner.lock().await;
-        g.running = false;
-        g.processed = processed;
-        g.succeeded = succeeded;
-        g.failed = failed;
-        g.current.clear();
-        g.finished_at = Utc::now().to_rfc3339();
-    }
+    crate::ops::finish_job(
+        &state,
+        &job_id,
+        status,
+        msg.clone(),
+        json!({ "total": total, "succeeded": succeeded, "failed": failed }),
+    )
+    .await;
     let level = if failed > 0 { "warn" } else { "info" };
     log_activity(
         &state,
         level,
         "retry",
         &msg,
-        Some(json!({ "total": processed, "succeeded": succeeded, "failed": failed })),
-    )
-    .await;
-    publish(
-        &state,
-        "retry_batch",
-        json!({
-            "running": false,
-            "total": processed,
-            "succeeded": succeeded,
-            "failed": failed,
-        }),
+        Some(json!({ "total": total, "succeeded": succeeded, "failed": failed })),
     )
     .await;
 }

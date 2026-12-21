@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Loader2, EyeOff, RotateCcw, AlertTriangle, CheckCircle2, Clock, FileVideo, ListChecks, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { useAppEvents } from "@/lib/sse";
+import { isJobFinal, useJobs } from "@/lib/jobs";
 import { KIND_LABEL, cn, formatBytes, formatTime } from "@/lib/utils";
-import type { MediaFile, WorkDetail, WorkItem } from "@/lib/types";
+import type { Job, MediaFile, WorkDetail, WorkItem } from "@/lib/types";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -61,19 +63,20 @@ export function WorkDetailDialog({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [rematchMedia, setRematchMedia] = useState<MediaFile | null>(null);
   const [tab, setTab] = useState<"files" | "items">("files");
+  const { jobs, trackJob } = useJobs();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (silent = false) => {
     if (!workId) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const d = await api<WorkDetail>(`/api/works/${workId}`);
       setDetail(d);
       // 不完整作品默认先看缺失条目，其余默认先看文件
-      setTab(d.status === "incomplete" ? "items" : "files");
+      if (!silent) setTab(d.status === "incomplete" ? "items" : "files");
     } catch (e: any) {
-      toast.error(e.message || "读取作品详情失败");
+      if (!silent) toast.error(e.message || "读取作品详情失败");
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [workId]);
 
@@ -83,6 +86,30 @@ export function WorkDetailDialog({
       load();
     }
   }, [open, workId, load]);
+
+  useAppEvents((ev) => {
+    if (!open || !workId) return;
+    if (ev.type === "job" && isJobFinal(ev.payload) && ev.payload.meta?.workId === workId) {
+      load(true);
+      onChanged();
+    }
+  });
+
+  const itemPending = (itemId: number) =>
+    busyKey === `item-${itemId}` ||
+    jobs.some((j) => j.status === "running" && j.kind === "ignore_item" && j.meta?.itemId === itemId);
+  const seasonPending = (season: number) =>
+    busyKey === `season-${season}` ||
+    jobs.some(
+      (j) =>
+        j.status === "running" &&
+        j.kind === "ignore_season" &&
+        j.meta?.workId === workId &&
+        j.meta?.season === season,
+    );
+  const confirmPending =
+    busyKey === "confirm" ||
+    jobs.some((j) => j.status === "running" && j.kind === "confirm_work" && j.meta?.workId === workId);
 
   const grouped = useMemo(() => {
     if (!detail) return [];
@@ -98,16 +125,21 @@ export function WorkDetailDialog({
 
   const toggleItem = async (item: WorkItem) => {
     if (!detail) return;
+    const nextIgnored = !item.ignored;
     setBusyKey(`item-${item.id}`);
+    // 立即乐观更新忽略状态，后台完成后由 SSE 任务事件校准
+    setDetail((d) =>
+      d ? { ...d, items: d.items.map((x) => (x.id === item.id ? { ...x, ignored: nextIgnored } : x)) } : d,
+    );
     try {
-      const d = await api<WorkDetail>(`/api/works/${detail.id}/items/${item.id}/ignore`, {
+      const r = await api<{ job: Job }>(`/api/works/${detail.id}/items/${item.id}/ignore`, {
         method: "POST",
-        body: { ignored: !item.ignored },
+        body: { ignored: nextIgnored },
       });
-      setDetail(d);
-      onChanged();
+      trackJob(r.job);
     } catch (e: any) {
       toast.error(e.message || "操作失败");
+      load(true);
     } finally {
       setBusyKey(null);
     }
@@ -116,27 +148,36 @@ export function WorkDetailDialog({
   const toggleSeason = async (season: number, ignored: boolean) => {
     if (!detail) return;
     setBusyKey(`season-${season}`);
+    setDetail((d) =>
+      d
+        ? {
+            ...d,
+            items: d.items.map((x) =>
+              x.seasonNumber === season && !x.present ? { ...x, ignored } : x,
+            ),
+          }
+        : d,
+    );
     try {
-      const d = await api<WorkDetail>(`/api/works/${detail.id}/seasons/${season}/ignore`, {
+      const r = await api<{ job: Job }>(`/api/works/${detail.id}/seasons/${season}/ignore`, {
         method: "POST",
         body: { ignored },
       });
-      setDetail(d);
-      onChanged();
+      trackJob(r.job);
     } catch (e: any) {
       toast.error(e.message || "操作失败");
+      load(true);
     } finally {
       setBusyKey(null);
     }
   };
 
   const confirm = async () => {
-    if (!detail) return;
+    if (!detail || confirmPending) return;
     setBusyKey("confirm");
     try {
-      await api(`/api/works/${detail.id}/confirm`, { method: "POST" });
-      toast.success(`《${detail.title}》已移入媒体库`);
-      onChanged();
+      const r = await api<{ job: Job }>(`/api/works/${detail.id}/confirm`, { method: "POST" });
+      trackJob(r.job);
       onOpenChange(false);
     } catch (e: any) {
       toast.error(e.message || "确认入库失败");
@@ -166,24 +207,27 @@ export function WorkDetailDialog({
           {it.airDate && <div className="text-[11px] text-slate-400">{it.airDate}</div>}
         </div>
         <ItemStatus item={it} />
-        {ignoreTargetable && !it.present && (
-          <Button
-            size="sm"
-            variant={it.ignored ? "outline" : "ghost"}
-            disabled={busyKey === `item-${it.id}`}
-            onClick={() => toggleItem(it)}
-            title={it.ignored ? "取消忽略" : "忽略此条目"}
-          >
-            {busyKey === `item-${it.id}` ? (
-              <Loader2 className="animate-spin" />
-            ) : it.ignored ? (
-              <RotateCcw />
-            ) : (
-              <EyeOff />
-            )}
-            <span className="hidden sm:inline">{it.ignored ? "取消忽略" : "忽略"}</span>
-          </Button>
-        )}
+        {ignoreTargetable && !it.present && (() => {
+          const pending = itemPending(it.id);
+          return (
+            <Button
+              size="sm"
+              variant={it.ignored ? "outline" : "ghost"}
+              disabled={pending}
+              onClick={() => toggleItem(it)}
+              title={it.ignored ? "取消忽略" : "忽略此条目"}
+            >
+              {pending ? (
+                <Loader2 className="animate-spin" />
+              ) : it.ignored ? (
+                <RotateCcw />
+              ) : (
+                <EyeOff />
+              )}
+              <span className="hidden sm:inline">{it.ignored ? "取消忽略" : "忽略"}</span>
+            </Button>
+          );
+        })()}
       </div>
     );
   };
@@ -353,10 +397,10 @@ export function WorkDetailDialog({
                                   <Button
                                     size="sm"
                                     variant="outline"
-                                    disabled={busyKey === `season-${season}`}
+                                    disabled={seasonPending(season)}
                                     onClick={() => toggleSeason(season, true)}
                                   >
-                                    {busyKey === `season-${season}` ? <Loader2 className="animate-spin" /> : <EyeOff />}
+                                    {seasonPending(season) ? <Loader2 className="animate-spin" /> : <EyeOff />}
                                     忽略本季缺失
                                   </Button>
                                 )}
@@ -364,7 +408,7 @@ export function WorkDetailDialog({
                                   <Button
                                     size="sm"
                                     variant="ghost"
-                                    disabled={busyKey === `season-${season}`}
+                                    disabled={seasonPending(season)}
                                     onClick={() => toggleSeason(season, false)}
                                   >
                                     <RotateCcw /> 取消忽略本季
@@ -389,8 +433,8 @@ export function WorkDetailDialog({
                   关闭
                 </Button>
                 {allowConfirm && detail.status === "staged" && (
-                  <Button variant="gradient" onClick={confirm} disabled={busyKey === "confirm"}>
-                    {busyKey === "confirm" ? <Loader2 className="animate-spin" /> : <Check />}
+                  <Button variant="gradient" onClick={confirm} disabled={confirmPending}>
+                    {confirmPending ? <Loader2 className="animate-spin" /> : <Check />}
                     确认入库
                   </Button>
                 )}
@@ -405,9 +449,8 @@ export function WorkDetailDialog({
         onOpenChange={(o) => !o && setRematchMedia(null)}
         onDone={() => {
           setRematchMedia(null);
-          // 重匹配后作品可能已变化/被替换（旧作品在最后一个文件被移出时会删除），关闭详情并让列表刷新
+          // 重匹配在后台执行，关闭详情；完成后由 SSE job 事件刷新列表
           onOpenChange(false);
-          onChanged();
         }}
       />
     </>

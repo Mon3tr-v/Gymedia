@@ -34,7 +34,8 @@ gymedia/
 │     │  ├─ mod.rs                 # 扫描任务编排（发现→解析→匹配→去重→探测→落盘→按需清理空目录）
 │     │  ├─ works.rs               # 作品与条目的创建/同步、完整度重算、忽略、流转状态机
 │     │  └─ mover.rs               # 云盘 mkdir/ensure_dirs、移动合并、扫描内目录缓存、单次 DFS/按需空目录清理（不清理流转目录本身）
-│     ├─ jobs.rs                   # 定时刷新未播/未上映内容并生成提醒
+│     ├─ jobs.rs                   # 定时刷新未播/未上映内容并生成提醒；启动时恢复残留 running 扫描任务
+│     ├─ ops.rs                    # 通用后台操作任务注册表（JobView/OperationManager）：进度更新、去重、SSE job 事件
 │     └─ api/
 │        ├─ mod.rs                 # 路由表与鉴权分层
 │        ├─ auth.rs                # /api/auth/*
@@ -43,16 +44,17 @@ gymedia/
 │        ├─ media.rs               # /api/dashboard、/api/scan、/api/tasks、/api/media、/api/alerts、TMDB 图片代理
 │        ├─ probe.rs               # 仅容器内可见的 /internal/probe/{fileId} Range 转发代理（ffprobe 专用）
 │        ├─ miaochuan.rs           # /api/miaochuan/*（JSON 解析预览、导入/导出任务、暂停/继续/取消、失败明细、下载导出）
-│        ├─ works.rs               # /api/works/*（中转站、不完整、媒体库、忽略、确认入库、刷新）
+│        ├─ works.rs               # /api/works/*（中转站、不完整、媒体库、忽略、确认入库、刷新；全部提交为后台任务）
+│        ├─ ops.rs                 # /api/jobs、/api/jobs/{id}（后台任务列表与详情）
 │        └─ events.rs              # /api/events（SSE）
 ├─ frontend/                       # React + Vite + TypeScript + Tailwind + shadcn/ui 风格组件
 │  ├─ package.json / vite.config.ts / tsconfig.json / tsconfig.node.json
 │  ├─ tailwind.config.ts / postcss.config.js / index.html / components.json
 │  └─ src/
 │     ├─ main.tsx / App.tsx / index.css     # 路由、iOS 玻璃风设计令牌
-│     ├─ lib/{api.ts,sse.ts,utils.ts}
+│     ├─ lib/{api.ts,sse.ts,jobs.tsx,utils.ts}   # jobs.tsx：全局后台任务上下文（SSE job + 轮询兜底 + 完成 toast）
 │     ├─ components/ui/*.tsx                # button/card/input/dialog/select/switch/tabs/... (shadcn 风格)
-│     ├─ components/                        # AppShell、DirectoryPicker、Poster、WorkCard、TokenEditor 等
+│     ├─ components/                        # AppShell、JobsDock（右下角悬浮进度）、DirectoryPicker、Poster、WorkCard、WorkDetailDialog、RematchDialog 等
 │     └─ pages/                             # Setup/Login/Dashboard/Scan/Staging/Incomplete/Failed/Library/Settings
 ├─ docs/                           # 开发文档（本目录）
 ├─ Dockerfile                      # 单一应用镜像（多阶段）：前端静态产物 + Rust 后端 + ffprobe + nginx-light

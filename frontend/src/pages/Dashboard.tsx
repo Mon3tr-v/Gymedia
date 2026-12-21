@@ -18,8 +18,9 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useAppEvents } from "@/lib/sse";
+import { isJobFinal, useJobs } from "@/lib/jobs";
 import { cn, formatBytes, formatRelative } from "@/lib/utils";
-import type { ActivityLog, AlertRow, TaskRow } from "@/lib/types";
+import type { ActivityLog, AlertRow, Job, TaskRow } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -43,6 +44,8 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
+  const { jobs, trackJob } = useJobs();
+  const refreshRunning = jobs.some((j) => j.status === "running" && j.kind === "refresh_works");
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -60,7 +63,8 @@ export default function Dashboard() {
   }, [load]);
 
   useAppEvents((ev) => {
-    if (!["task", "work", "alert", "guangya"].includes(ev.type)) return;
+    const jobFinished = ev.type === "job" && isJobFinal(ev.payload);
+    if (!["task", "work", "alert", "guangya"].includes(ev.type) && !jobFinished) return;
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => load(true), 600);
   });
@@ -79,15 +83,12 @@ export default function Dashboard() {
   };
 
   const refreshWorks = async () => {
-    setBusy("refresh");
+    if (refreshRunning) return;
     try {
-      const r = await api<{ checked: number; changed: number }>("/api/works/refresh", { method: "POST" });
-      toast.success(`已检查 ${r.checked} 个作品，${r.changed} 个有更新`);
-      load(true);
+      const r = await api<{ job: Job }>("/api/works/refresh", { method: "POST" });
+      trackJob(r.job);
     } catch (e: any) {
-      toast.error(e.message || "刷新失败");
-    } finally {
-      setBusy(null);
+      toast.error(e.message || "启动检查更新失败");
     }
   };
 
@@ -138,9 +139,9 @@ export default function Dashboard() {
               {busy === "scan" || dash.activeTask ? <Loader2 className="animate-spin" /> : <Play />}
               {dash.activeTask ? "扫描中…" : "开始扫描"}
             </Button>
-            <Button variant="outline" onClick={refreshWorks} disabled={busy !== null}>
-              {busy === "refresh" ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              检查更新
+            <Button variant="outline" onClick={refreshWorks} disabled={refreshRunning}>
+              {refreshRunning ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+              {refreshRunning ? "检查中…" : "检查更新"}
             </Button>
           </div>
         </div>

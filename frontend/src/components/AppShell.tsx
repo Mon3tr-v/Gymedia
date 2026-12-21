@@ -19,6 +19,8 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useAppEvents } from "@/lib/sse";
 import { useAuth } from "@/lib/auth";
+import { JobsProvider } from "@/lib/jobs";
+import { JobsDock } from "@/components/JobsDock";
 import { cn } from "@/lib/utils";
 
 const NAV = [
@@ -87,6 +89,8 @@ export function AppShell() {
 
   useAppEvents((ev) => {
     if (ev.type === "work" || ev.type === "task") {
+      refreshCounts();
+    } else if (ev.type === "job" && ev.payload?.status && ev.payload.status !== "running") {
       refreshCounts();
     } else if (ev.type === "alert") {
       toast.warning(ev.payload?.title || "新提醒", { description: ev.payload?.message });
@@ -174,6 +178,7 @@ export function AppShell() {
   );
 
   return (
+    <JobsProvider>
     <div className="relative min-h-screen w-full overflow-x-hidden">
       {/* 桌面端固定侧边栏 */}
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-[264px] p-4 lg:block">
@@ -233,6 +238,8 @@ export function AppShell() {
           </div>
         </main>
       </div>
+      <JobsDock />
     </div>
+    </JobsProvider>
   );
 }

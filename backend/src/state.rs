@@ -22,6 +22,6 @@ pub struct AppState {
     pub strm_running: Arc<std::sync::atomic::AtomicBool>,
     /// JSON 秒传后台任务运行时状态（同一时刻只允许一个导入/导出任务）
     pub miaochuan: Arc<crate::miaochuan::MiaochuanRuntime>,
-    /// 失败项「全部重试」后台任务进度（同一时刻只允许一个）
-    pub retry_batch: Arc<crate::pipeline::RetryBatchState>,
+    /// 通用后台操作进度（确认入库/检查更新/删除/重试/重匹配等，前端右下角悬浮展示）
+    pub ops: Arc<crate::ops::OperationManager>,
 }

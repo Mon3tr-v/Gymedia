@@ -123,13 +123,13 @@ staging|incomplete|library/
 
 入口：① 「失败文件」页的手动匹配；② 「中转站 / 不完整 / 媒体库」作品详情中的文件列表（展示 `原始文件名 → 当前文件名`）点「重匹配」。
 
-1. `POST /api/media/{id}/rematch { tmdbType, tmdbId, season?, episode? }`：
+1. `POST /api/media/{id}/rematch { tmdbType, tmdbId, season?, episode? }`（立即返回后台任务 `{job}`，前端在右下角悬浮显示进度，完成后 SSE `job` 事件刷新列表）：
    - **电影**（`tmdbType=movie`）：直接使用 `tmdbId`（属于合集时自动归入合集）。
    - **剧集**（`tmdbType=tv`）：使用 `tmdbId + season + episode` 关联条目；参数缺失时回退到原始文件名解析出的季集，仍缺失返回 400。
 2. 后端先调用 TMDB 校验该电影/剧集可获取（失败直接报错，不改动现有文件与作品）。
 3. 解除该文件与旧作品的关联：`work_items.present=false`；若旧作品已无任何文件则删除作品记录（其云盘空目录由随后的清理步骤移除），否则重算旧作品完整度与位置；清空该文件的旧伴随文件记录。
 4. 设置 `forced=true` 并写入新的 `tmdb_type/tmdb_id/season_number/episode_number`，然后复用**已保存的真实 ffprobe 结果**与**原始文件名解析结果**（不改用已被重命名的当前文件名）重新进入落盘流程：生成新名字 → 移动到新作品目录（剧集为 `<剧集目录>/Season XX/`）→ 伴随文件按新主名重新移动/重命名 → 清理空目录 → 重算完整度。
-5. 若新匹配仍失败（如剧集不存在该集），文件进入 `failed/…`，返回的 `item.status="failed"` 附带原因，可在失败页继续重试/重匹配。
+5. 若新匹配仍失败（如剧集不存在该集），文件进入 `failed/…`，后台任务状态为 `failed` 并附带原因（`result.error`），可在失败页继续重试/重匹配。
 
 ## 8. 事件（SSE）
 
@@ -138,6 +138,7 @@ staging|incomplete|library/
 | type | 说明 |
 |---|---|
 | `task` | 扫描任务进度（id、status、total、processed、succeeded、failed、message） |
+| `job` | 通用后台操作任务（确认入库/删除/检查更新/重试/重匹配/忽略）进度与结果，payload 同 `Job` |
 | `work` | 作品新增/状态变化/忽略变化 |
 | `alert` | 新提醒（未播内容已播出/上映、发现新内容） |
 | `notify` | 简短提示（用于前端 toast） |

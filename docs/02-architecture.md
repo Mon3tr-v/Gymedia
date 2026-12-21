@@ -50,6 +50,7 @@
 | `pipeline/works.rs` | 作品元数据 upsert、条目同步、完整度计算、流转状态同步、确认入库、忽略、提醒 |
 | `pipeline/mod.rs` | 扫描任务生命周期、inbox 递归发现、单文件处理（探测→解析→匹配→落盘）、失败处理、手动重匹配 |
 | `jobs.rs` | 启动时把残留 running 任务标记失败；按 `refreshHours` 定时刷新未播内容 |
+| `ops.rs` | 通用后台操作管理（`OperationManager` + `JobView`）：内存保留最近 40 条任务，支持同键运行中去重、进度/阶段更新、结束汇总；每次变更经 SSE `job` 事件推送，供前端右下角悬浮进度展示 |
 | `api/*` | 路由与处理器（详见 `04-api.md`） |
 
 ## 3. 光鸭云盘客户端（Rust 重写自 guangyaclient / OpenList 驱动）
@@ -74,14 +75,14 @@
 3. 每个后端实例的订阅协程收到后写入进程内 `broadcast` 通道。
 4. `GET /api/events?token=<JWT>` 以 SSE（`data: <json>`）持续输出，15s keepalive；前端 `EventSource` 3s 自动重连。
 
-事件类型：`task`（扫描任务快照）、`work`（作品状态变更）、`alert`（新提醒）、`log`（活动日志）、`guangya`（登录态变更）。
+事件类型：`task`（扫描任务快照）、`job`（通用后台操作任务进度/完成）、`work`（作品状态变更）、`alert`（新提醒）、`log`（活动日志）、`guangya`（登录态变更）。
 
 ## 5. 任务模型
 
 - 单实例后端（compose 默认 1 副本）。扫描任务写入 `tasks` 表并 `tokio::spawn` 执行；同一时间只允许一个 `running` 扫描（冲突返回 409）。
 - 启动时 `jobs::recover_stale_tasks` 将残留 `running` 任务标记为失败（“服务重启，任务中断”）。
 - 每个文件处理独立捕获失败，不中断整次扫描；进度通过 `task` 事件与数据库实时更新。
-- 手动重匹配（`/api/media/{id}/rematch`）在请求线程内同步处理单个文件。
+- 通用后台操作任务（`ops::OperationManager`，内存态）：确认入库（单/批）、删除作品/失败项、检查更新、单条重试/重匹配、全部重试、忽略条目/整季，接口立即返回 `{job}`，后台 `tokio::spawn` 执行并持续更新进度；前端 `JobsProvider` 通过 SSE `job` 事件 + `/api/jobs?active=true` 恢复 + 2s 轮询兜底，底部右侧悬浮展示进度，列表页按任务事件与乐观更新即时响应。同键运行中任务自动复用，避免重复提交。
 
 ## 6. 安全设计
 

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cloud;
 pub mod events;
 pub mod media;
+pub mod ops;
 pub mod probe;
 pub mod settings;
 pub mod strm;
@@ -61,7 +62,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media", get(media::list_media))
         .route("/api/tmdb/search", get(media::tmdb_search))
         .route("/api/media/{id}/rematch", post(media::rematch))
-        .route("/api/media/retry-failed", get(media::retry_all_failed_status).post(media::retry_all_failed))
+        .route("/api/jobs", get(ops::list_jobs))
+        .route("/api/jobs/{id}", get(ops::get_job))
+        .route("/api/media/retry-failed", post(media::retry_all_failed))
         .route("/api/media/{id}", delete(media::delete_media))
         .route("/api/media/{id}/retry", post(media::retry))
         .route("/api/alerts", get(media::list_alerts))

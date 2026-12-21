@@ -248,3 +248,21 @@ export interface ActivityLog {
   meta?: any;
   createdAt: string;
 }
+
+export interface Job {
+  id: string;
+  kind: string;
+  title: string;
+  status: "running" | "success" | "failed" | "partial" | string;
+  total: number;
+  processed: number;
+  succeeded: number;
+  failed: number;
+  current: string;
+  message: string;
+  createdAt: string;
+  startedAt: string;
+  finishedAt: string;
+  result?: any;
+  meta?: any;
+}
