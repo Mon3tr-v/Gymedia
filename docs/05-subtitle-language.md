@@ -42,7 +42,7 @@
    - `chs&eng` `chs_eng` `chs.eng` `chs-eng` `简英` `简英双语` `中英` `中英双字` `双语` `chseng` → `chs.eng`
    - `cht&eng` `cht_eng` `繁英` → `cht.eng`
    - `chs&cht` `chs_cht` `简繁` `简繁双语` `chs&chs`→`chs`、`chs.cht`
-   - `jpn&chs` `jpn_chs` `jpchs` `日简` → `jpn.chs`；`jpn&cht` → `jpn.cht`
+   - `jpn&chs` `jpn_chs` `jpchs` `简日` `日简` → `jpn.chs`；`jpn&cht` `jpn_cht` `jpcht` `繁日` `日繁` → `jpn.cht`
    - `eng&chs` → `eng.chs`（保持原顺序）
 2. **多段拆分**：尾段先按 `.` `_` `-` 空格 `&` `+` `,` `，` `、` 拆成词，每个词查单语言表或组合表；命中则依次收集，去重保持顺序。
 3. **顺序**：主语言在前；`chs` 与 `cht` 同时出现时按输入顺序（`chs.cht`）；`jpn` + 中文字幕时 `jpn` 在前（`jpn.chs`）。
@@ -59,6 +59,8 @@
 | `Movie.2020.1080p.BluRay.简英双语.ass` | `.chs.eng` |
 | `Movie.2020.1080p.BluRay.jpsc.ass` | `.jpn.chs` |
 | `Movie.2020.1080p.BluRay.jptc.ass` | `.jpn.cht` |
+| `Movie.2020.1080p.BluRay.简日.ass` | `.jpn.chs` |
+| `Movie.2020.1080p.BluRay.繁日.ass` | `.jpn.cht` |
 | `Movie.2020.1080p.BluRay.jpn.chs.ass` | `.jpn.chs` |
 | `Movie.2020.1080p.BluRay.chs&eng&sdh.ass` | `.chs.eng` |
 | `Movie.2020.1080p.BluRay.default.ass` | （无标签，仅改主名） |

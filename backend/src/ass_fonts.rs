@@ -942,14 +942,16 @@ fn parse_cff_dict_charstrings_offset(dict: &[u8]) -> Option<usize> {
                 if i + 2 > dict.len() {
                     return None;
                 }
-                stack.push(0);
+                let v = i32::from(b - 247) * 256 + i32::from(dict[i + 1]) + 108;
+                stack.push(v);
                 i += 2;
             }
             251..=254 => {
                 if i + 2 > dict.len() {
                     return None;
                 }
-                stack.push(0);
+                let v = -(i32::from(b - 251) * 256 + i32::from(dict[i + 1]) + 108);
+                stack.push(v);
                 i += 2;
             }
             255 => {
@@ -1939,6 +1941,23 @@ mod cff_sanitize_tests {
         font.extend_from_slice(&(cff.len() as u32).to_be_bytes());
         font.extend_from_slice(&cff);
         font
+    }
+
+    #[test]
+    fn dict_charstrings_offset_decodes_all_integer_encodings() {
+        // 1 字节正数 (f9 c1 = 813)，对应 FOT-HummingStd-E.otf 的 CharStrings 偏移
+        assert_eq!(parse_cff_dict_charstrings_offset(&[0xf9, 0xc1, 0x11]), Some(813));
+        // 5 字节整数 2087，对应 FOT-TsukuAOldMinPr6N-D.otf
+        assert_eq!(
+            parse_cff_dict_charstrings_offset(&[29, 0, 0, 0x08, 0x27, 17]),
+            Some(2087)
+        );
+        // 2 字节负数与短整数不应误判为有效偏移
+        assert_eq!(parse_cff_dict_charstrings_offset(&[0xfb, 0x89, 0x11]), None);
+        assert_eq!(
+            parse_cff_dict_charstrings_offset(&[28, 0, 10, 0x11]),
+            Some(10)
+        );
     }
 
     #[test]

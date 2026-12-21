@@ -142,8 +142,8 @@ static COMBINED_MAP: Lazy<HashMap<&'static str, Vec<&'static str>>> = Lazy::new(
         ("cht_chs", &["cht", "chs"]),
         ("日简", &["jpn", "chs"]),
         ("日繁", &["jpn", "cht"]),
-        ("简日", &["chs", "jpn"]),
-        ("繁日", &["cht", "jpn"]),
+        ("简日", &["jpn", "chs"]),
+        ("繁日", &["jpn", "cht"]),
     ];
     for (k, v) in entries {
         m.insert(k, v.to_vec());
@@ -302,6 +302,10 @@ mod tests {
         assert_eq!(normalize_language_suffix("chs&eng&sdh").as_deref(), Some("chs.eng"));
         assert_eq!(normalize_language_suffix("default").as_deref(), None);
         assert_eq!(normalize_language_suffix("chs-eng").as_deref(), Some("chs.eng"));
+        assert_eq!(normalize_language_suffix("简日").as_deref(), Some("jpn.chs"));
+        assert_eq!(normalize_language_suffix("繁日").as_deref(), Some("jpn.cht"));
+        assert_eq!(normalize_language_suffix("日简").as_deref(), Some("jpn.chs"));
+        assert_eq!(normalize_language_suffix("日繁").as_deref(), Some("jpn.cht"));
     }
 
     #[test]
