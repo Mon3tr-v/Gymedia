@@ -97,6 +97,9 @@ pub struct Candidate {
     pub overview: Option<String>,
     pub poster_path: Option<String>,
     pub score: f64,
+    /// TMDB 热度，仅用于同分候选的消歧
+    #[serde(default)]
+    pub popularity: Option<f64>,
 }
 
 enum MatchDecision {
@@ -267,10 +270,8 @@ async fn search_movie_candidates(tmdb: &TmdbClient, parsed: &ParsedMedia) -> App
                 overview: r.overview,
                 poster_path: r.poster_path,
                 score: s,
+                popularity: r.popularity,
             });
-        }
-        if !out.is_empty() {
-            break;
         }
     }
     enrich_candidates_with_aliases(tmdb, "movie", parsed, &mut out).await;
@@ -308,10 +309,8 @@ async fn search_tv_candidates(tmdb: &TmdbClient, parsed: &ParsedMedia) -> AppRes
                 overview: r.overview,
                 poster_path: r.poster_path,
                 score: s,
+                popularity: r.popularity,
             });
-        }
-        if !out.is_empty() {
-            break;
         }
     }
     enrich_candidates_with_aliases(tmdb, "tv", parsed, &mut out).await;
@@ -364,6 +363,15 @@ fn decide(cands: &[Candidate], min_score: f64) -> MatchDecision {
     }
     if let Some(second) = cands.get(1) {
         if second.tmdb_id != best.tmdb_id && second.score >= min_score && second.score >= best.score - 0.03 {
+            // 同分/近似分候选（常见于动画与真人版共用原名）：若热度差距悬殊，取明显更热门的一方
+            if let (Some(p1), Some(p2)) = (best.popularity, second.popularity) {
+                if p1 >= p2 * 1.5 + 1.0 {
+                    return MatchDecision::Matched(best.tmdb_id);
+                }
+                if p2 >= p1 * 1.5 + 1.0 {
+                    return MatchDecision::Matched(second.tmdb_id);
+                }
+            }
             return MatchDecision::Failed {
                 reason: format!("存在多个相近候选：{} 与 {}", best.title, second.title),
             };
@@ -825,6 +833,32 @@ pub async fn get_media(state: &AppState, id: i64) -> AppResult<MediaFileRow> {
     row.ok_or_else(|| AppError::not_found(format!("媒体文件 {id} 不存在")))
 }
 
+/// 用所在目录名补充片名查询（文件名标题被缩写/缺少全名时，如
+/// `Komi-san S2 [13]` 的父目录为 `... Komi-san wa, Komyushou Desu. S2 ...`）。
+fn augment_queries_from_path(parsed: &mut ParsedMedia, rel_path: &str) {
+    let mut segs: Vec<&str> = rel_path.split('/').filter(|s| !s.trim().is_empty()).collect();
+    if segs.is_empty() {
+        return;
+    }
+    segs.pop(); // 最后一段是文件名
+    for seg in segs.iter().rev().take(2) {
+        for q in parser::folder_title_queries(seg) {
+            let nq = norm_title(&q);
+            if nq.is_empty() {
+                continue;
+            }
+            if parsed
+                .title_queries
+                .iter()
+                .any(|existing| norm_title(existing) == nq)
+            {
+                continue;
+            }
+            parsed.title_queries.push(q);
+        }
+    }
+}
+
 pub async fn process_media_file(
     state: &AppState,
     ctx: &ScanContext,
@@ -868,7 +902,7 @@ async fn process_media_file_core(
     file: &CloudFile,
     siblings: &[CloudFile],
     sibling_dirs: &[CloudFile],
-    _rel_dir: &str,
+    rel_dir: &str,
 ) -> Result<(), ProcessFail> {
     let row = get_media(state, media_id).await?;
     sqlx::query("UPDATE media_files SET status = 'probing', updated_at = now() WHERE id = $1")
@@ -902,6 +936,12 @@ async fn process_media_file_core(
             }
         }
     }
+    let path_hint = row
+        .cloud_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(rel_dir);
+    augment_queries_from_path(&mut parsed, path_hint);
     let parsed_val = serde_json::to_value(&parsed).unwrap_or(Value::Null);
     sqlx::query("UPDATE media_files SET parsed = $1, updated_at = now() WHERE id = $2")
         .bind(&parsed_val)
@@ -1246,6 +1286,81 @@ async fn ensure_movie_item(
     Ok(item)
 }
 
+fn find_episode_targets<'a>(
+    items: &'a [WorkItemRow],
+    season: i32,
+    ep: i32,
+    ep_end: i32,
+) -> Vec<&'a WorkItemRow> {
+    let mut v: Vec<&'a WorkItemRow> = Vec::new();
+    for e in ep..=ep_end {
+        if let Some(it) = items.iter().find(|i| {
+            i.kind == "episode" && i.season_number == Some(season) && i.episode_number == Some(e)
+        }) {
+            v.push(it);
+        }
+    }
+    v
+}
+
+fn tv_episode_exists(items: &[WorkItemRow], season: i32, ep: i32) -> bool {
+    items.iter().any(|i| {
+        i.kind == "episode" && i.season_number == Some(season) && i.episode_number == Some(ep)
+    })
+}
+
+/// 当按文件名解析出的 (season, ep) 在 TMDB 条目中不存在时，兼容常见发布命名：
+/// 1) 分季但集号跨季累计（如 `S2 [13]` → S2E01、`S3 [48]` → S3E01）：减去此前正季的集数；
+/// 2) TMDB 只有单个正季而文件名/目录标注了 S2/S3（如 `Komi-san S2 [13]`）：回退到唯一正季同集号。
+fn remap_missing_tv_target(
+    items: &[WorkItemRow],
+    season: i32,
+    ep: i32,
+    ep_end: i32,
+) -> Option<(i32, i32, i32)> {
+    let season_exists = items
+        .iter()
+        .any(|i| i.kind == "episode" && i.season_number == Some(season));
+    if season_exists {
+        let mut prior = 0i32;
+        for s in 1..season {
+            let max_ep = items
+                .iter()
+                .filter(|i| i.kind == "episode" && i.season_number == Some(s))
+                .filter_map(|i| i.episode_number)
+                .max()
+                .unwrap_or(0);
+            prior += max_ep;
+        }
+        if prior > 0 {
+            let new_ep = ep - prior;
+            let new_end = ep_end - prior;
+            if new_ep >= 1
+                && tv_episode_exists(items, season, new_ep)
+                && tv_episode_exists(items, season, new_end.max(new_ep))
+            {
+                return Some((season, new_ep, new_end.max(new_ep)));
+            }
+        }
+        return None;
+    }
+    let mut seasons: Vec<i32> = items
+        .iter()
+        .filter(|i| i.kind == "episode")
+        .filter_map(|i| i.season_number)
+        .filter(|s| *s > 0)
+        .collect();
+    seasons.sort_unstable();
+    seasons.dedup();
+    if seasons.len() == 1 {
+        let only = seasons[0];
+        if tv_episode_exists(items, only, ep) && tv_episode_exists(items, only, ep_end.max(ep)) {
+            return Some((only, ep, ep_end.max(ep)));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_tv(
     state: &AppState,
@@ -1273,13 +1388,13 @@ async fn process_tv(
     };
     let computed_category =
         classify::classify(&ctx.classification.tv, &classify_input).unwrap_or_default();
-    let season = parsed
+    let mut season = parsed
         .season
         .ok_or_else(|| fail("parse_failed", "无法确定季号（Sxx）"))?;
-    let ep = parsed
+    let mut ep = parsed
         .episode
         .ok_or_else(|| fail("parse_failed", "无法确定集号（Exx）"))?;
-    let ep_end = parsed.episode_end.unwrap_or(ep).max(ep);
+    let mut ep_end = parsed.episode_end.unwrap_or(ep).max(ep);
     let first_air = tmdb::parse_date(&detail.first_air_date);
     let year = first_air.map(|d| d.year());
     let base_ctx = NameContext {
@@ -1323,12 +1438,21 @@ async fn process_tv(
         work.category.clone()
     };
     let items = works::get_items(&state.pool, work.id).await?;
-    let mut targets: Vec<&WorkItemRow> = Vec::new();
-    for e in ep..=ep_end {
-        if let Some(it) = items.iter().find(|i| {
-            i.kind == "episode" && i.season_number == Some(season) && i.episode_number == Some(e)
-        }) {
-            targets.push(it);
+    let mut targets = find_episode_targets(&items, season, ep, ep_end);
+    if targets.is_empty() {
+        if let Some((ns, ne, nend)) = remap_missing_tv_target(&items, season, ep, ep_end) {
+            tracing::info!(
+                "tv target remapped for {}: S{:02}E{:02} -> S{:02}E{:02}",
+                row.name,
+                season,
+                ep,
+                ns,
+                ne
+            );
+            season = ns;
+            ep = ne;
+            ep_end = nend;
+            targets = find_episode_targets(&items, season, ep, ep_end);
         }
     }
     if targets.is_empty() {
@@ -2213,6 +2337,110 @@ mod tests {
         assert_eq!(
             score_candidate_title(&queries, "Breaking Bad", "Breaking Bad", &aliases),
             1.0
+        );
+    }
+
+    fn wi(season: i32, ep: i32) -> WorkItemRow {
+        WorkItemRow {
+            id: i64::from(season) * 1000 + i64::from(ep),
+            work_id: 1,
+            kind: "episode".into(),
+            tmdb_id: Some(1),
+            season_number: Some(season),
+            episode_number: Some(ep),
+            title: String::new(),
+            air_date: None,
+            released: true,
+            ignored: false,
+            present: false,
+            media_file_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn cand(id: i64, score: f64, popularity: f64) -> Candidate {
+        Candidate {
+            tmdb_type: "tv".into(),
+            tmdb_id: id,
+            title: format!("t{id}"),
+            original_title: String::new(),
+            year: Some(2021),
+            overview: None,
+            poster_path: None,
+            score,
+            popularity: Some(popularity),
+        }
+    }
+
+    #[test]
+    fn remap_cumulative_season_episode_numbers() {
+        // 分季且集号跨季累计：S2 [13] → S2E01
+        let mut many: Vec<WorkItemRow> = (1..=12).map(|e| wi(1, e)).collect();
+        many.extend((1..=12).map(|e| wi(2, e)));
+        assert_eq!(remap_missing_tv_target(&many, 2, 13, 13), Some((2, 1, 1)));
+        assert_eq!(remap_missing_tv_target(&many, 2, 13, 14), Some((2, 1, 2)));
+        assert_eq!(remap_missing_tv_target(&many, 2, 25, 25), None);
+    }
+
+    #[test]
+    fn remap_single_tmdb_season_marks_s2_to_season_one() {
+        // TMDB 只有一季 24 集，发布标为 S2 但集号 13-24 连续
+        let items: Vec<WorkItemRow> = (1..=24).map(|e| wi(1, e)).collect();
+        assert_eq!(remap_missing_tv_target(&items, 2, 13, 13), Some((1, 13, 13)));
+        // 多季作品没有分季缺失时不做单季回退
+        let mut multi = items.clone();
+        multi.extend((1..=12).map(|e| wi(2, e)));
+        assert_eq!(remap_missing_tv_target(&multi, 3, 1, 1), None);
+    }
+
+    #[test]
+    fn episode_targets_support_jjk_grouped_cumulative_numbers() {
+        let mut items: Vec<WorkItemRow> = (1..=24).map(|e| wi(1, e)).collect();
+        items.extend((1..=23).map(|e| wi(2, e)));
+        items.extend((1..=12).map(|e| wi(3, e)));
+        assert_eq!(remap_missing_tv_target(&items, 3, 48, 48), Some((3, 1, 1)));
+        assert_eq!(remap_missing_tv_target(&items, 2, 25, 25), Some((2, 1, 1)));
+        assert_eq!(remap_missing_tv_target(&items, 1, 25, 25), None);
+    }
+
+    #[test]
+    fn decide_breaks_exact_score_tie_by_popularity() {
+        let cs = vec![cand(129637, 1.0, 3.1552), cand(123876, 1.0, 20.45)];
+        assert!(matches!(decide(&cs, 0.9), MatchDecision::Matched(123876)));
+        // 热度接近时仍视为多候选歧义，不擅自选择
+        let cs2 = vec![cand(1, 1.0, 5.0), cand(2, 1.0, 6.0)];
+        assert!(matches!(decide(&cs2, 0.9), MatchDecision::Failed { .. }));
+    }
+
+    #[test]
+    fn augment_queries_from_parent_folder_name() {
+        let mut parsed = parser::parse_filename(
+            "[Nekomoe kissaten&VCB-Studio] Komi-san S2 [13][Ma10p_1080p][x265_flac_aac]",
+        );
+        assert_eq!(parsed.title, "Komi-san");
+        assert_eq!(parsed.season, Some(2));
+        assert_eq!(parsed.episode, Some(13));
+        augment_queries_from_path(
+            &mut parsed,
+            "/inbox/[VCB-Studio] Komi-san/[Nekomoe kissaten&VCB-Studio] Komi-san wa, Komyushou Desu. S2 [Ma10p_1080p]/[Nekomoe kissaten&VCB-Studio] Komi-san S2 [13][Ma10p_1080p][x265_flac_aac].mkv",
+        );
+        assert!(
+            parsed
+                .title_queries
+                .iter()
+                .any(|q| q == "Komi-san wa, Komyushou Desu"),
+            "{:?}",
+            parsed.title_queries
+        );
+        // 目录补充查询不应重复已有标题
+        assert_eq!(
+            parsed
+                .title_queries
+                .iter()
+                .filter(|q| norm_title(q) == norm_title("Komi-san"))
+                .count(),
+            1
         );
     }
 }
