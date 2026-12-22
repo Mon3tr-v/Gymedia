@@ -43,6 +43,8 @@ enum CachedValue {
     TvDetail(TvDetail),
     SeasonDetail(SeasonDetail),
     CollectionDetail(CollectionDetail),
+    EpisodeGroups(Vec<EpisodeGroupSummary>),
+    EpisodeGroupDetail(EpisodeGroupDetail),
 }
 
 static TMDB_CACHE: Lazy<Mutex<HashMap<String, (Instant, CachedValue)>>> =
@@ -288,6 +290,30 @@ impl TmdbClient {
             .get(&format!("/tv/{tv_id}/season/{season_number}"), &[])
             .await?;
         cache_put(key, CachedValue::SeasonDetail(v.clone()));
+        Ok(v)
+    }
+
+    pub async fn episode_groups(&self, tv_id: i64) -> AppResult<Vec<EpisodeGroupSummary>> {
+        let key = format!("egs|{}|{tv_id}", self.language);
+        if let Some(CachedValue::EpisodeGroups(v)) = cache_get(&key) {
+            return Ok(v);
+        }
+        let resp: EpisodeGroupsResponse = self
+            .get(&format!("/tv/{tv_id}/episode_groups"), &[])
+            .await?;
+        cache_put(key, CachedValue::EpisodeGroups(resp.results.clone()));
+        Ok(resp.results)
+    }
+
+    pub async fn episode_group_detail(&self, group_id: &str) -> AppResult<EpisodeGroupDetail> {
+        let key = format!("egd|{}|{group_id}", self.language);
+        if let Some(CachedValue::EpisodeGroupDetail(v)) = cache_get(&key) {
+            return Ok(v);
+        }
+        let v: EpisodeGroupDetail = self
+            .get(&format!("/tv/episode_group/{group_id}"), &[])
+            .await?;
+        cache_put(key, CachedValue::EpisodeGroupDetail(v.clone()));
         Ok(v)
     }
 
@@ -675,4 +701,65 @@ pub struct Episode {
 pub struct SeasonDetail {
     #[serde(default = "Vec::new")]
     pub episodes: Vec<Episode>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpisodeGroupSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub episode_count: i32,
+    #[serde(default)]
+    pub group_count: i32,
+    #[serde(default, rename = "type")]
+    pub r#type: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct EpisodeGroupsResponse {
+    #[serde(default = "Vec::new")]
+    results: Vec<EpisodeGroupSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpisodeGroupDetail {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub r#type: i32,
+    #[serde(default = "Vec::new")]
+    pub groups: Vec<EpisodeGroupSubgroup>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpisodeGroupSubgroup {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub order: i32,
+    #[serde(default = "Vec::new")]
+    pub episodes: Vec<EpisodeGroupEpisode>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpisodeGroupEpisode {
+    pub id: i64,
+    #[serde(default)]
+    pub season_number: i32,
+    #[serde(default)]
+    pub episode_number: i32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub air_date: Option<String>,
+    #[serde(default)]
+    pub order: i32,
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::Serialize;
@@ -11,7 +11,7 @@ use crate::models::{WorkItemRow, WorkRow};
 use crate::pipeline::mover;
 use crate::settings::{self, FlowDir};
 use crate::state::AppState;
-use crate::tmdb::{self, MovieDetail, TmdbClient, TvDetail};
+use crate::tmdb::{self, EpisodeGroupDetail, MovieDetail, TmdbClient, TvDetail};
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -541,7 +541,262 @@ pub async fn create_alert(
 
 // ---------- TMDB sync ----------
 
+/// 由 TMDB episode group（分季组）生成的标准条目（季/集均为分组后的本地编号）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupedEpisode {
+    pub season: i32,
+    pub episode: i32,
+    pub tmdb_episode_id: i64,
+    pub title: String,
+    pub air_date: Option<NaiveDate>,
+}
+
+/// 从分季组的子分组名解析季号：`Specials`→0，`Season 3`/`Season 3: Part 1`→3，`第 2 季`→2。
+pub fn parse_group_season(name: &str) -> Option<i32> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.contains("special") || trimmed.contains("特别") || trimmed.contains("番外") {
+        return Some(0);
+    }
+    if let Some(pos) = lower.find("season") {
+        let rest = &lower[pos + "season".len()..];
+        let digits: String = rest
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<i32>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(pos) = trimmed.find('第') {
+        let rest = trimmed[pos + '第'.len_utf8()..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<i32>() {
+            if n > 0 && rest.contains('季') {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// 把 TMDB 分季组展开成条目：按子分组名称/顺序得到季号，组内按 `order` 排列后从 1 连续编号。
+/// 同名季（如 "Season 3" 与 "Season 3 Part 2"）会合并并续接集号。
+pub fn build_group_items(group: &EpisodeGroupDetail) -> Vec<GroupedEpisode> {
+    let mut subgroups = group.groups.clone();
+    subgroups.sort_by_key(|g| g.order);
+    let mut offsets: HashMap<i32, i32> = HashMap::new();
+    let mut used_seasons: HashSet<i32> = HashSet::new();
+    let mut next_fallback = 1i32;
+    let mut out = Vec::new();
+    for sg in subgroups {
+        let season = match parse_group_season(&sg.name) {
+            Some(n) => n,
+            None => {
+                while used_seasons.contains(&next_fallback) {
+                    next_fallback += 1;
+                }
+                let n = next_fallback;
+                next_fallback += 1;
+                n
+            }
+        };
+        used_seasons.insert(season);
+        let mut eps = sg.episodes;
+        eps.sort_by_key(|e| e.order);
+        let base = offsets.get(&season).copied().unwrap_or(0);
+        let ep_count = eps.len() as i32;
+        for (idx, ep) in eps.into_iter().enumerate() {
+            let local = base + idx as i32 + 1;
+            let title = if ep.name.trim().is_empty() {
+                format!("第{}集", local)
+            } else {
+                ep.name.trim().to_string()
+            };
+            out.push(GroupedEpisode {
+                season,
+                episode: local,
+                tmdb_episode_id: ep.id,
+                title,
+                air_date: tmdb::parse_date(&ep.air_date),
+            });
+        }
+        offsets.insert(season, base + ep_count);
+    }
+    out
+}
+
+/// 选择可用的 TMDB 分季组（type=6）：优先名为 "Seasons" 的组，并校验其覆盖了
+/// 标准非特别篇季的全部集（避免采用不完整/过时的自定义分组）。
+async fn resolve_episode_group(
+    tctx: &TmdbSyncCtx<'_>,
+    tv: &TvDetail,
+) -> Option<EpisodeGroupDetail> {
+    let groups = match tctx.tmdb.episode_groups(tv.id).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!("episode groups {}/ list failed: {e}", tv.id);
+            return None;
+        }
+    };
+    let mut candidates: Vec<_> = groups.iter().filter(|g| g.r#type == 6).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|g| {
+        if g.name.trim().eq_ignore_ascii_case("seasons") {
+            0
+        } else {
+            1
+        }
+    });
+    let mut standard_ids: HashSet<i64> = HashSet::new();
+    for season in &tv.seasons {
+        if season.season_number == 0 {
+            continue;
+        }
+        match tctx.tmdb.season_detail(tv.id, season.season_number).await {
+            Ok(sd) => standard_ids.extend(sd.episodes.iter().map(|e| e.id)),
+            Err(e) => tracing::warn!(
+                "episode group validation: season detail {}/{} failed: {e}",
+                tv.id,
+                season.season_number
+            ),
+        }
+    }
+    for cand in candidates {
+        let detail = match tctx.tmdb.episode_group_detail(&cand.id).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("episode group {} detail failed: {e}", cand.id);
+                continue;
+            }
+        };
+        if detail.groups.is_empty() {
+            continue;
+        }
+        let group_ids: HashSet<i64> = detail
+            .groups
+            .iter()
+            .flat_map(|g| g.episodes.iter().map(|e| e.id))
+            .collect();
+        let missing = standard_ids
+            .iter()
+            .filter(|id| !group_ids.contains(id))
+            .count();
+        if missing == 0 {
+            return Some(detail);
+        }
+        tracing::info!(
+            "episode group {} ({}) skipped: missing {} standard episodes",
+            cand.id,
+            cand.name,
+            missing
+        );
+    }
+    None
+}
+
 pub async fn sync_tv_items(
+    state: &AppState,
+    tctx: &TmdbSyncCtx<'_>,
+    work_id: i64,
+    tv: &TvDetail,
+) -> AppResult<SyncSummary> {
+    if let Some(group) = resolve_episode_group(tctx, tv).await {
+        return sync_tv_items_from_group(state, tctx, work_id, &group).await;
+    }
+    sync_tv_items_standard(state, tctx, work_id, tv).await
+}
+
+async fn sync_tv_items_from_group(
+    state: &AppState,
+    tctx: &TmdbSyncCtx<'_>,
+    work_id: i64,
+    group: &EpisodeGroupDetail,
+) -> AppResult<SyncSummary> {
+    let mut summary = SyncSummary::default();
+    let existing = get_items(&state.pool, work_id).await?;
+    let wanted = build_group_items(group);
+    let mut matched: HashSet<i64> = HashSet::new();
+    for ge in &wanted {
+        let air = ge.air_date;
+        let released_now = match air {
+            Some(d) => d <= tctx.today,
+            None => true,
+        };
+        let title = ge.title.clone();
+        let label = format!("S{:02}E{:02} {}", ge.season, ge.episode, title);
+        if let Some(item) = existing.iter().find(|i| {
+            i.kind == "episode"
+                && i.season_number == Some(ge.season)
+                && i.episode_number == Some(ge.episode)
+        }) {
+            matched.insert(item.id);
+            let newly = !item.released && released_now;
+            let released = item.released || released_now;
+            if newly
+                || item.tmdb_id != Some(ge.tmdb_episode_id)
+                || item.title != title
+                || item.air_date != air
+            {
+                sqlx::query(
+                    "UPDATE work_items SET tmdb_id = $1, title = $2, air_date = $3, released = $4, updated_at = now() WHERE id = $5",
+                )
+                .bind(ge.tmdb_episode_id)
+                .bind(&title)
+                .bind(air)
+                .bind(released)
+                .bind(item.id)
+                .execute(&state.pool)
+                .await?;
+            }
+            if newly {
+                summary.newly_released.push(label);
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO work_items (work_id, kind, tmdb_id, season_number, episode_number, title, air_date, released) \
+                 VALUES ($1, 'episode', $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(work_id)
+            .bind(ge.tmdb_episode_id)
+            .bind(ge.season)
+            .bind(ge.episode)
+            .bind(&title)
+            .bind(air)
+            .bind(released_now)
+            .execute(&state.pool)
+            .await?;
+            summary.new_items.push(label);
+        }
+    }
+    // 分季结构外且未绑定文件的旧条目（如原版未拆分的长季条目）直接清理
+    for item in &existing {
+        if item.kind == "episode" && !matched.contains(&item.id) {
+            if item.present || item.media_file_id.is_some() {
+                tracing::warn!(
+                    "grouped sync keeps present item {} (S{:?}E{:?}) for work {}",
+                    item.id,
+                    item.season_number,
+                    item.episode_number,
+                    work_id
+                );
+            } else {
+                sqlx::query("DELETE FROM work_items WHERE id = $1")
+                    .bind(item.id)
+                    .execute(&state.pool)
+                    .await?;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+async fn sync_tv_items_standard(
     state: &AppState,
     tctx: &TmdbSyncCtx<'_>,
     work_id: i64,
@@ -833,4 +1088,108 @@ pub async fn clear_attention(state: &AppState, work_id: i64) -> AppResult<()> {
         .execute(&state.pool)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tmdb::{EpisodeGroupDetail, EpisodeGroupEpisode, EpisodeGroupSubgroup};
+
+    fn ep(id: i64, season: i32, num: i32, order: i32, name: &str, air: Option<&str>) -> EpisodeGroupEpisode {
+        EpisodeGroupEpisode {
+            id,
+            season_number: season,
+            episode_number: num,
+            name: name.to_string(),
+            air_date: air.map(|s| s.to_string()),
+            order,
+        }
+    }
+
+    fn sub(id: &str, name: &str, order: i32, episodes: Vec<EpisodeGroupEpisode>) -> EpisodeGroupSubgroup {
+        EpisodeGroupSubgroup {
+            id: id.to_string(),
+            name: name.to_string(),
+            order,
+            episodes,
+        }
+    }
+
+    #[test]
+    fn parses_season_numbers_from_episode_group_names() {
+        assert_eq!(parse_group_season("Season 1"), Some(1));
+        assert_eq!(parse_group_season("Season 3: Part 1"), Some(3));
+        assert_eq!(parse_group_season("seasons 2"), Some(2));
+        assert_eq!(parse_group_season("Specials"), Some(0));
+        assert_eq!(parse_group_season("Special"), Some(0));
+        assert_eq!(parse_group_season("特别篇"), Some(0));
+        assert_eq!(parse_group_season("第 2 季"), Some(2));
+        assert_eq!(parse_group_season("第3季"), Some(3));
+        assert_eq!(parse_group_season("Story Arcs"), None);
+    }
+
+    #[test]
+    fn builds_grouped_items_with_local_episode_numbers() {
+        // 模仿 TMDB "Seasons" 组：原版第 1 季 1..=4 集被拆成 Season 1 (第1-2集) 与 Season 2 (第3-4集)，
+        // 另有 Specials 季号为 0；子分组顺序与 episodes 顺序故意打乱。
+        let group = EpisodeGroupDetail {
+            id: "g".into(),
+            name: "Seasons".into(),
+            r#type: 6,
+            groups: vec![
+                sub("s2", "Season 2", 2, vec![
+                    ep(14, 1, 4, 1, "第四集", Some("2024-01-11")),
+                    ep(13, 1, 3, 0, "第三集", Some("2024-01-04")),
+                ]),
+                sub("s1", "Season 1", 1, vec![
+                    ep(11, 1, 1, 0, "第一集", Some("2024-01-01")),
+                    ep(12, 1, 2, 1, "第二集", Some("2024-01-08")),
+                ]),
+                sub("sp", "Specials", 0, vec![
+                    ep(21, 0, 9, 0, "特别篇", Some("2023-12-31")),
+                ]),
+            ],
+        };
+        let items = build_group_items(&group);
+        let got: Vec<(i32, i32, i64, &str)> = items
+            .iter()
+            .map(|i| (i.season, i.episode, i.tmdb_episode_id, i.title.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 1, 21, "特别篇"),
+                (1, 1, 11, "第一集"),
+                (1, 2, 12, "第二集"),
+                (2, 1, 13, "第三集"),
+                (2, 2, 14, "第四集"),
+            ]
+        );
+        assert_eq!(items[0].air_date, NaiveDate::from_ymd_opt(2023, 12, 31));
+        assert_eq!(items[3].air_date, NaiveDate::from_ymd_opt(2024, 1, 4));
+    }
+
+    #[test]
+    fn merges_split_groups_of_same_season_continuously() {
+        let group = EpisodeGroupDetail {
+            id: "g".into(),
+            name: "Seasons".into(),
+            r#type: 6,
+            groups: vec![
+                sub("a", "Season 3", 3, vec![
+                    ep(31, 1, 48, 0, "甲", None),
+                    ep(32, 1, 49, 1, "乙", None),
+                ]),
+                sub("b", "Season 3: Part 2", 4, vec![
+                    ep(33, 1, 50, 0, "丙", None),
+                ]),
+            ],
+        };
+        let items = build_group_items(&group);
+        let got: Vec<(i32, i32, i64)> = items
+            .iter()
+            .map(|i| (i.season, i.episode, i.tmdb_episode_id))
+            .collect();
+        assert_eq!(got, vec![(3, 1, 31), (3, 2, 32), (3, 3, 33)]);
+    }
 }

@@ -6,7 +6,7 @@
 |---|---|---|
 | `movie` | 不属于任何 TMDB 合集的单部电影 | 1 条 `kind=movie` |
 | `collection` | 电影详情 `belongs_to_collection` 非空；合集来自 TMDB `/collection/{id}` 的 `parts` | 合集中每部电影 1 条 `kind=movie`（`tmdb_id` = 电影 ID） |
-| `tv` | 剧集详情 `seasons` 下每一季的每一集（**包含 S00 特别篇**） | 每集 1 条 `kind=episode`（`season_number`、`episode_number`、`tmdb_id` = 集 ID） |
+| `tv` | 优先使用 TMDB 可用分季组（`/tv/{id}/episode_groups` 中 `type=6` 的组，优先 `Seasons`）：子分组名→季号（Specials/特别篇=0、Season N/第 N 季=N），组内按 `order` 连续编号 1..N；分季组需覆盖全部标准非特别篇集，否则回退剧集详情 `seasons` 下每一季的每一集（**包含 S00 特别篇**） | 每集 1 条 `kind=episode`（分季时 `season_number`/`episode_number` 为分组后的本地编号，`tmdb_id` 仍为集 ID；分季外且未绑定文件的旧条目会在同步时清理） |
 
 ## 2. 关键属性
 

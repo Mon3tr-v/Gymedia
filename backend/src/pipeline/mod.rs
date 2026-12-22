@@ -663,7 +663,18 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
             tracing::info!("scan: cleaned {removed} empty inbox dirs");
         }
     }
-    let msg = format!("扫描完成：共 {total} 个视频，成功 {succeeded}，失败 {failed}");
+    // 兜底修复历史/本轮遗留的「已移动未改名」伴随文件
+    let mut repair_note = String::new();
+    match repair_unmoved_companions(state).await {
+        Ok((fixed, failed)) if fixed > 0 || failed > 0 => {
+            repair_note = format!("；伴随文件补齐 {fixed} 个，失败 {failed} 个");
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("repair unmoved companions failed: {e}"),
+    }
+    let msg = format!(
+        "扫描完成：共 {total} 个视频，成功 {succeeded}，失败 {failed}{repair_note}"
+    );
     sqlx::query(
         "UPDATE tasks SET status = 'success', processed = $1, succeeded = $2, failed = $3, message = $4, finished_at = now() WHERE id = $5",
     )
@@ -677,6 +688,101 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
     emit_task(state, task_id).await;
     log_activity(state, "info", "scan", &msg, Some(json!({ "taskId": task_id }))).await;
     Ok(())
+}
+
+/// 同类告警去重：同一作品同类型已有未读告警时不再重复插入。
+async fn alert_once(
+    state: &AppState,
+    kind: &str,
+    work_id: Option<i64>,
+    title: &str,
+    message: &str,
+) -> AppResult<()> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM alerts WHERE kind = $1 AND work_id IS NOT DISTINCT FROM $2 AND read = false LIMIT 1",
+    )
+    .bind(kind)
+    .bind(work_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    works::create_alert(state, kind, work_id, title, message).await?;
+    Ok(())
+}
+
+/// 修复 `companion_files.moved = false` 的遗留项：按记录的父目录在云盘定位文件，
+/// 名称与 `target_name` 不一致则串行改名（带重试），成功后置 `moved = true`。
+/// 返回 `(已修复数, 仍失败数)`。
+pub async fn repair_unmoved_companions(state: &AppState) -> AppResult<(usize, usize)> {
+    let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, cloud_file_id, parent_id, target_name FROM companion_files WHERE moved = false ORDER BY id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut fixed = 0usize;
+    let mut failed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for (id, cloud_file_id, parent_id, target_name) in rows {
+        let expected = target_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(target_name.as_str())
+            .to_string();
+        let current_name = match state.guangya.list_all(&parent_id).await {
+            Ok(files) => files
+                .into_iter()
+                .find(|f| f.file_id == cloud_file_id)
+                .map(|f| f.file_name),
+            Err(e) => {
+                failed += 1;
+                failures.push(format!("读取目录失败（{target_name}）：{e}"));
+                continue;
+            }
+        };
+        let Some(current_name) = current_name else {
+            failed += 1;
+            failures.push(format!("云盘目录中未找到文件：{target_name}"));
+            continue;
+        };
+        if current_name != expected {
+            if let Err(e) = state.guangya.rename(&cloud_file_id, &expected).await {
+                failed += 1;
+                failures.push(format!("重命名 {current_name} 失败：{e}"));
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                continue;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        }
+        sqlx::query("UPDATE companion_files SET moved = true WHERE id = $1")
+            .bind(id)
+            .execute(&state.pool)
+            .await?;
+        fixed += 1;
+    }
+    if fixed > 0 || failed > 0 {
+        let msg = if failures.is_empty() {
+            format!("伴随文件补齐：修正 {fixed} 个")
+        } else {
+            format!(
+                "伴随文件补齐：修正 {fixed} 个，失败 {failed} 个（{}）",
+                failures.join("；")
+            )
+        };
+        log_activity(
+            state,
+            if failed > 0 { "error" } else { "info" },
+            "place",
+            &msg,
+            Some(json!({ "fixed": fixed, "failed": failed, "failures": failures })),
+        )
+        .await;
+        if failed > 0 {
+            let _ = alert_once(state, "companion_failed", None, "伴随文件补齐失败", &msg).await;
+        }
+    }
+    Ok((fixed, failed))
 }
 
 // ---------- Per-file processing ----------
@@ -1458,8 +1564,9 @@ async fn place_and_finish(
             }
         }
 
-        // 1) move companions in one batch; fall back to per-file moves on batch failure
+        // 1) move companions in one batch; fall back to serial per-file moves on batch failure
         let mut move_ok: Vec<bool> = vec![true; comp_plans.len()];
+        let mut comp_failures: Vec<String> = Vec::new();
         let need_move: Vec<usize> = comp_plans
             .iter()
             .enumerate()
@@ -1473,11 +1580,19 @@ async fn place_and_finish(
                 Err(e) => {
                     tracing::warn!("batch move companions failed, fallback per file: {e}");
                     for &i in &need_move {
-                        move_ok[i] = state
+                        match state
                             .guangya
                             .move_files(&[comp_plans[i].0.clone()], &leaf_id)
                             .await
-                            .is_ok();
+                        {
+                            Ok(()) => {}
+                            Err(e2) => {
+                                move_ok[i] = false;
+                                comp_failures
+                                    .push(format!("移动 {} 失败：{e2}", comp_plans[i].1));
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     }
                 }
             }
@@ -1488,28 +1603,22 @@ async fn place_and_finish(
             }
         }
 
-        // 2) rename only when the name actually changes; bounded concurrency (4 at a time)
+        // 2) rename only when the name actually changes; strictly serial with a short gap
         let mut rename_ok: Vec<bool> = vec![true; comp_plans.len()];
-        let rename_jobs: Vec<(usize, String, String)> = comp_plans
-            .iter()
-            .enumerate()
-            .filter(|(i, p)| move_ok[*i] && p.1 != p.4)
-            .map(|(i, p)| (i, p.0.clone(), p.4.clone()))
-            .collect();
-        for chunk in rename_jobs.chunks(4) {
-            let results = futures::future::join_all(chunk.iter().map(|(_, cfid, target)| {
-                let g = &state.guangya;
-                let cfid = cfid.clone();
-                let target = target.clone();
-                async move { g.rename(&cfid, &target).await }
-            }))
-            .await;
-            for ((idx, _, _), res) in chunk.iter().zip(results) {
-                if let Err(e) = res {
-                    tracing::warn!("companion {} handling failed: {e}", comp_plans[*idx].1);
-                    rename_ok[*idx] = false;
+        for i in 0..comp_plans.len() {
+            if !move_ok[i] || comp_plans[i].1 == comp_plans[i].4 {
+                continue;
+            }
+            match state.guangya.rename(&comp_plans[i].0, &comp_plans[i].4).await {
+                Ok(()) => {}
+                Err(e) => {
+                    rename_ok[i] = false;
+                    tracing::warn!("companion {} rename failed: {e}", comp_plans[i].1);
+                    comp_failures.push(format!("重命名 {} 失败：{e}", comp_plans[i].1));
                 }
             }
+            // 串行逐个改名，留轻微间隔避免触发光鸭限流
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
         }
         for (i, (cfid, orig, role, lang, target, _src_parent)) in
             comp_plans.into_iter().enumerate()
@@ -1525,51 +1634,76 @@ async fn place_and_finish(
             });
         }
 
-        // 3) Sibling Fonts/ directory fonts move to <leaf>/Fonts/<original name> (batch move)
+        // 3) Sibling Fonts/ directory fonts move to <leaf>/Fonts/<original name> (batch move, serial fallback)
         if let Some(fdir) = sibling_dirs
             .iter()
             .find(|d| d.is_dir && subtitle::is_fonts_dir(&d.file_name))
         {
-            if let Ok(files) = state.guangya.list_all(&fdir.file_id).await {
-                let font_files: Vec<CloudFile> = files.into_iter().filter(|f| !f.is_dir).collect();
-                if !font_files.is_empty() {
-                    if let Ok(fonts_dir) = mover::ensure_folder_path_cached(
-                        &state.guangya,
-                        &leaf_id,
-                        &["Fonts".to_string()],
-                        Some(&ctx.dir_cache),
-                    )
-                    .await
-                    {
-                        let font_ids: Vec<String> =
-                            font_files.iter().map(|f| f.file_id.clone()).collect();
-                        let mut moved_flags = vec![true; font_files.len()];
-                        match state.guangya.move_files(&font_ids, &fonts_dir.leaf_id).await {
-                            Ok(()) => {}
-                            Err(e) => {
-                                tracing::warn!("batch move fonts failed, fallback per file: {e}");
+            match state.guangya.list_all(&fdir.file_id).await {
+                Err(e) => {
+                    comp_failures.push(format!("读取字体目录 {} 失败：{e}", fdir.file_name))
+                }
+                Ok(files) => {
+                    let font_files: Vec<CloudFile> =
+                        files.into_iter().filter(|f| !f.is_dir).collect();
+                    if !font_files.is_empty() {
+                        match mover::ensure_folder_path_cached(
+                            &state.guangya,
+                            &leaf_id,
+                            &["Fonts".to_string()],
+                            Some(&ctx.dir_cache),
+                        )
+                        .await
+                        {
+                            Err(e) => comp_failures
+                                .push(format!("准备字体目录 {} 失败：{e}", fdir.file_name)),
+                            Ok(fonts_dir) => {
+                                let font_ids: Vec<String> =
+                                    font_files.iter().map(|f| f.file_id.clone()).collect();
+                                let mut moved_flags = vec![true; font_files.len()];
+                                match state.guangya.move_files(&font_ids, &fonts_dir.leaf_id).await {
+                                    Ok(()) => {}
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "batch move fonts failed, fallback per file: {e}"
+                                        );
+                                        for (i, f) in font_files.iter().enumerate() {
+                                            match state
+                                                .guangya
+                                                .move_files(&[f.file_id.clone()], &fonts_dir.leaf_id)
+                                                .await
+                                            {
+                                                Ok(()) => {}
+                                                Err(e2) => {
+                                                    moved_flags[i] = false;
+                                                    comp_failures.push(format!(
+                                                        "移动字体 {} 失败：{e2}",
+                                                        f.file_name
+                                                    ));
+                                                }
+                                            }
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                120,
+                                            ))
+                                            .await;
+                                        }
+                                    }
+                                }
                                 for (i, f) in font_files.iter().enumerate() {
-                                    moved_flags[i] = state
-                                        .guangya
-                                        .move_files(&[f.file_id.clone()], &fonts_dir.leaf_id)
-                                        .await
-                                        .is_ok();
+                                    if moved_flags[i] {
+                                        ctx.touch_dir(&f.parent_id);
+                                    }
+                                    comp_rows.push(CompanionRow {
+                                        cloud_file_id: f.file_id.clone(),
+                                        parent_id: fonts_dir.leaf_id.clone(),
+                                        original_name: f.file_name.clone(),
+                                        role: "font".into(),
+                                        lang: String::new(),
+                                        target_name: format!("Fonts/{}", f.file_name),
+                                        moved: moved_flags[i],
+                                    });
                                 }
                             }
-                        }
-                        for (i, f) in font_files.iter().enumerate() {
-                            if moved_flags[i] {
-                                ctx.touch_dir(&f.parent_id);
-                            }
-                            comp_rows.push(CompanionRow {
-                                cloud_file_id: f.file_id.clone(),
-                                parent_id: fonts_dir.leaf_id.clone(),
-                                original_name: f.file_name.clone(),
-                                role: "font".into(),
-                                lang: String::new(),
-                                target_name: format!("Fonts/{}", f.file_name),
-                                moved: moved_flags[i],
-                            });
                         }
                     }
                 }
@@ -1605,6 +1739,36 @@ async fn place_and_finish(
             .await
             {
                 tracing::warn!("insert companion rows failed: {e}");
+                comp_failures.push(format!("写入伴随文件记录失败：{e}"));
+            }
+        }
+
+        if !comp_failures.is_empty() {
+            let detail = comp_failures.join("；");
+            let msg = format!(
+                "《{}》{} 有 {} 个伴随文件未完成移动/改名：{detail}",
+                plan.work_title,
+                plan.final_name,
+                comp_failures.len()
+            );
+            tracing::warn!("{msg}");
+            log_activity(
+                state,
+                "error",
+                "place",
+                &msg,
+                Some(json!({
+                    "mediaId": media_id,
+                    "workId": plan.work_id,
+                    "failures": comp_failures,
+                })),
+            )
+            .await;
+            let title = format!("《{}》伴随文件处理失败", plan.work_title);
+            if let Err(e) =
+                alert_once(state, "companion_failed", Some(plan.work_id), &title, &msg).await
+            {
+                tracing::warn!("create companion failure alert failed: {e}");
             }
         }
 

@@ -72,7 +72,7 @@
 | work_id | BIGINT FK→works ON DELETE CASCADE | |
 | kind | TEXT | `movie`（单部电影或合集里的某部）/ `episode` |
 | tmdb_id | BIGINT | 电影 ID / 集 ID |
-| season_number / episode_number | INT | 仅剧集（S00 特别篇为 0） |
+| season_number / episode_number | INT | 仅剧集（S00 特别篇为 0）；TMDB 有可用分季组时按分季组的季号与组内 1..N 本地集号存储 |
 | title | TEXT | 电影标题 / 集标题 |
 | air_date | DATE | 上映/播出日期（地区化） |
 | released | BOOLEAN | 是否已上映/已播出（未播/未上映不计缺失） |
@@ -101,7 +101,7 @@
 | renamed_name / target_dir | TEXT | 重命名后的文件名 / 目标相对目录 |
 
 ### companion_files（伴随文件）
-记录与视频同主名的字幕/音轨/字体（以及 Fonts 目录内字体）的处理结果：`media_file_id`、`cloud_file_id`、`parent_id`、`original_name`、`role(subtitle|audio|font)`、`lang_tags`（如 `jpn.chs`）、`target_name`、`moved`。
+记录与视频同主名的字幕/音轨/字体（以及 Fonts 目录内字体）的处理结果：`media_file_id`、`cloud_file_id`、`parent_id`、`original_name`、`role(subtitle|audio|font)`、`lang_tags`（如 `jpn.chs`）、`target_name`、`moved`。`moved=false` 表示移动/改名未全部完成：扫描结束的自动补齐会按记录重新定位云盘文件并串行改名后置为 `true`，无法修复时保持 `false` 并写告警。
 
 ### tasks
 扫描任务：`kind='scan'`、`status(running|success|failed)`、`total/processed/succeeded/failed`、`message`、`started_at/finished_at`。
@@ -110,7 +110,7 @@
 `level(info|warn|error)`、`category(scan|place|work|library|failed|cloud)`、`message`、`meta` JSONB、`created_at`。
 
 ### alerts
-`kind='work_update'`、`work_id`、`title`、`message`、`read`、`created_at`。
+`kind='work_update'`（TMDB 新播出/新上映）或 `kind='companion_failed'`（伴随文件移动/改名失败）、`work_id`、`title`、`message`、`read`、`created_at`。
 
 ## 2. 状态流转
 

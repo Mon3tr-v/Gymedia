@@ -21,7 +21,10 @@ inbox（递归扫描，跳过 skip_dirs）
 [3] 作品（work）与条目（work_item）同步
   │   · 单部电影 → kind=movie，1 个 item
   │   · 属于 TMDB 合集（belongs_to_collection）→ kind=collection，合集内每部电影 1 个 item
-  │   · 剧集 → kind=tv，S00–Sxx 每集 1 个 item（含特别篇）
+  │   · 剧集 → kind=tv，S00–Sxx 每集 1 个 item（含特别篇）；若 TMDB 存在 type=6 的「分季」episode group
+  │     （优先名为 Seasons 的组，并校验其覆盖全部标准非特别篇剧集，否则回退原始季）：
+  │     按子分组名解析季号（Season N / Specials / 第 N 季）、组内按 order 重排为本地 SxxExx 编号，
+  │     同步时以分季结构为准，清理分季外且未绑定文件的旧条目
   │   · 条目已存在（重复文件）→ failed/duplicate（此时尚未探测）
   ▼
 [4] ffprobe 远程探测（仅在解析、TMDB 匹配与重复检查都通过后执行）：
@@ -40,7 +43,7 @@ inbox（递归扫描，跳过 skip_dirs）
   ▼
 [7] 写入：确保云盘目录（流转目录/分类?/作品目录…）→ 移动视频与伴随文件 → 重命名
   │   · 扫描内目录查找缓存 `(父目录, 名称小写) → 目录 id`：每集不再重复 list 分类/作品/季目录；作品目录移动后清空缓存
-  │   · 伴随字幕/音轨及 Fonts 目录字体批量 `move_files`（失败降级逐文件），rename 仅名称变化时执行且 4 并发，伴随记录一次多行 INSERT
+  │   · 伴随字幕/音轨及 Fonts 目录字体批量 `move_files`（失败降级逐个文件，串行并留间隔），rename 仅名称变化时执行且严格串行（无并发，光鸭 API 对限流/网络抖动/5xx 自动指数退避重试），伴随记录一次多行 INSERT；仍失败则写 activity log(error) + `companion_failed` 告警并保持 `moved=false`，扫描结束自动补齐
   │   · 文件已在目标目录/名称已一致时跳过对应 move/rename
   │   失败 → 回滚，文件移入 failed/transfer_failed
   ▼
@@ -97,6 +100,8 @@ staging|incomplete|library/
 - **不处理**：`.nfo`、海报/图片（`.jpg .jpeg .png .webp .bmp`）、`.txt`、`.url` 等一律不移动、不改名、不删除。
 - 字幕/音轨重命名为「视频新主名 + `.语言标记` + 原扩展名」；无法识别语言标记时保留原主名后缀之外的部分（如 `.default` 丢弃，只保留规范化语言标签）；没有语言标签的字幕直接使用新主名。
 - 规范化规则见 `05-subtitle-language.md`。
+- **串行执行与失败处理**：伴随文件的 move（批失败后逐文件）与 rename 严格串行、无并发，每步之间留有短间隔；`guangya.rs` 的 `rename`/`move_files`/`create_dir`/`delete_files` 对限流（code 127/429）、网络错误、HTTP 5xx 做指数退避重试（rename 最多 5 次，其余 3–4 次）。仍失败时：记录 activity log（`level=error, category=place`）、同作品未读去重地插入 `companion_failed` 告警，`companion_files.moved=false`。
+- **自动补齐**：每次扫描结束时执行 `repair_unmoved_companions`，按 `companion_files.moved=false` 记录在其父目录定位云盘文件，名称不一致则串行改名并置 `moved=true`；仍无法修复的保留失败计数并写告警。
 
 ## 5. 跳过目录（默认，可编辑）
 

@@ -99,6 +99,34 @@ fn api_message(v: &Value) -> String {
     snippet(&v.to_string())
 }
 
+/// 接口返回是否算成功：显式把限流码/限流文案判为失败（即使 msg 为空）。
+fn api_response_ok(code: i64, msg: &str) -> bool {
+    if code == 127 || code == 429 || msg.contains("频繁") || msg.contains("稍后重试") {
+        return false;
+    }
+    code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success")
+}
+
+/// 判断上游错误是否值得重试（限流、网络抖动、临时 5xx）。
+fn is_retryable_upstream(err: &AppError) -> bool {
+    let AppError::Upstream(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_lowercase();
+    lower.contains("频繁")
+        || lower.contains("稍后重试")
+        || lower.contains("code 127")
+        || lower.contains("code 429")
+        || lower.contains("请求失败")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection")
+        || lower.contains("http 5")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("gateway timeout")
+}
+
 fn api_is_auth_invalid(v: &Value) -> bool {
     let code = vnum(&v["code"]);
     if code == 401 || code == 403 {
@@ -588,13 +616,41 @@ impl GuangyaManager {
         let val = self.post_api(path, body).await?;
         let code = vnum(&val["code"]);
         let msg = vstr(&val["msg"]);
-        let ok = code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success");
-        if !ok {
+        if !api_response_ok(code, &msg) {
             return Err(AppError::Upstream(format!(
                 "光鸭接口 {path} 失败: {msg} (code {code})"
             )));
         }
         Ok(val["data"].clone())
+    }
+
+    /// 对可重试的上游错误（限流 / 网络抖动 / 临时 5xx）做指数退避重试。
+    async fn retry_upstream<T, F, Fut>(
+        &self,
+        label: &str,
+        max_attempts: usize,
+        mut op: F,
+    ) -> AppResult<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = AppResult<T>>,
+    {
+        let mut delay = Duration::from_millis(400);
+        for attempt in 1..max_attempts {
+            match op().await {
+                Ok(v) => return Ok(v),
+                Err(e) if is_retryable_upstream(&e) => {
+                    tracing::warn!(
+                        "光鸭接口 {label} 第 {attempt} 次失败，{}ms 后重试：{e}",
+                        delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(4));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        op().await
     }
 
     // ---------- File system ----------
@@ -638,11 +694,15 @@ impl GuangyaManager {
     }
 
     pub async fn create_dir(&self, parent_id: &str, name: &str) -> AppResult<CloudFile> {
+        let body = json!({ "parentId": parent_id, "dirName": name, "failIfNameExist": false });
         let data = self
-            .api_data(
-                "/nd.bizuserres.s/v1/file/create_dir",
-                json!({ "parentId": parent_id, "dirName": name, "failIfNameExist": false }),
-            )
+            .retry_upstream("create_dir", 3, || {
+                let body = body.clone();
+                async move {
+                    self.api_data("/nd.bizuserres.s/v1/file/create_dir", body)
+                        .await
+                }
+            })
             .await?;
         let mut file = parse_cloud_file(&data).ok_or_else(|| {
             AppError::Upstream(format!("创建目录成功但返回数据异常: {data}"))
@@ -656,10 +716,14 @@ impl GuangyaManager {
     }
 
     pub async fn rename(&self, file_id: &str, new_name: &str) -> AppResult<()> {
-        self.api_data(
-            "/nd.bizuserres.s/v1/file/rename",
-            json!({ "fileId": file_id, "newName": new_name }),
-        )
+        let body = json!({ "fileId": file_id, "newName": new_name });
+        self.retry_upstream("rename", 5, || {
+            let body = body.clone();
+            async move {
+                self.api_data("/nd.bizuserres.s/v1/file/rename", body)
+                    .await
+            }
+        })
         .await?;
         Ok(())
     }
@@ -668,11 +732,15 @@ impl GuangyaManager {
         if file_ids.is_empty() {
             return Ok(());
         }
+        let body = json!({ "fileIds": file_ids, "parentId": parent_id });
         let data = self
-            .api_data(
-                "/nd.bizuserres.s/v1/file/move_file",
-                json!({ "fileIds": file_ids, "parentId": parent_id }),
-            )
+            .retry_upstream("move_file", 4, || {
+                let body = body.clone();
+                async move {
+                    self.api_data("/nd.bizuserres.s/v1/file/move_file", body)
+                        .await
+                }
+            })
             .await?;
         let task_id = vstr(&data["taskId"]);
         if !task_id.is_empty() {
@@ -685,11 +753,15 @@ impl GuangyaManager {
         if file_ids.is_empty() {
             return Ok(());
         }
+        let body = json!({ "fileIds": file_ids });
         let data = self
-            .api_data(
-                "/nd.bizuserres.s/v1/file/delete_file",
-                json!({ "fileIds": file_ids }),
-            )
+            .retry_upstream("delete_file", 3, || {
+                let body = body.clone();
+                async move {
+                    self.api_data("/nd.bizuserres.s/v1/file/delete_file", body)
+                        .await
+                }
+            })
             .await?;
         let task_id = vstr(&data["taskId"]);
         if !task_id.is_empty() {
@@ -766,4 +838,44 @@ pub fn session_summary(session: &GuangyaSession) -> Value {
         "user": user,
         "nickname": nickname,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_response_ok_flags_rate_limit_even_with_empty_message() {
+        assert!(api_response_ok(0, ""));
+        assert!(api_response_ok(200, "success"));
+        assert!(api_response_ok(0, "ok"));
+        assert!(!api_response_ok(127, ""));
+        assert!(!api_response_ok(429, ""));
+        assert!(!api_response_ok(0, "操作过于频繁，请稍后重试"));
+        assert!(!api_response_ok(400, "invalid"));
+    }
+
+    #[test]
+    fn retryable_upstream_classification() {
+        assert!(is_retryable_upstream(&AppError::Upstream(
+            "光鸭接口 /x 失败: 操作过于频繁 (code 127)".into()
+        )));
+        assert!(is_retryable_upstream(&AppError::Upstream(
+            "光鸭接口 /x 失败: (code 429)".into()
+        )));
+        assert!(is_retryable_upstream(&AppError::Upstream(
+            "光鸭接口 /x 请求失败: operation timed out".into()
+        )));
+        assert!(is_retryable_upstream(&AppError::Upstream(
+            "光鸭接口 /x 失败: HTTP 502 Bad Gateway".into()
+        )));
+        // 参数错误 / 未授权不重试
+        assert!(!is_retryable_upstream(&AppError::Upstream(
+            "光鸭接口 /x 失败: 文件不存在 (code 143)".into()
+        )));
+        assert!(!is_retryable_upstream(&AppError::Upstream(
+            "光鸭接口 /x 失败: HTTP 400".into()
+        )));
+        assert!(!is_retryable_upstream(&AppError::BadRequest("bad".into())));
+    }
 }
