@@ -253,6 +253,14 @@ pub async fn recover_stale(pool: &PgPool) {
     )
     .execute(pool)
     .await;
+    // 清理上次进程遗留的导入临时 JSON（中断的上传/解析）
+    if let Ok(mut rd) = tokio::fs::read_dir(upload_tmp_dir()).await {
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            if ent.file_name().to_string_lossy().starts_with("upload-") {
+                let _ = tokio::fs::remove_file(ent.path()).await;
+            }
+        }
+    }
 }
 
 // ---------- Rows ----------
@@ -1111,18 +1119,31 @@ fn preview_file(path: &FsPath) -> AppResult<PreviewStats> {
 }
 
 enum ParseMsg {
+    Meta { total_files: usize, total_bytes: i64 },
     Chunk(Vec<CleanEntry>),
     Done(ParseSummary),
 }
 
-fn parse_for_import(path: &FsPath, tx: tokio::sync::mpsc::Sender<ParseMsg>) -> AppResult<()> {
+fn parse_for_import(
+    path: &FsPath,
+    tx: tokio::sync::mpsc::Sender<ParseMsg>,
+    ctrl: Option<Arc<JobControl>>,
+) -> AppResult<()> {
     let meta = read_pack_meta(path)?;
+    // 先把文件总数发给后台任务，前端可在解析阶段看到进度范围
+    let _ = tx.blocking_send(ParseMsg::Meta {
+        total_files: meta.file_count,
+        total_bytes: meta.declared_size.unwrap_or(0),
+    });
     let strip_prefix = determine_strip_prefix(path, &meta)?;
     let mut norm = Normalizer::new(&meta, strip_prefix);
     let mut chunk: Vec<CleanEntry> = Vec::with_capacity(IMPORT_INSERT_CHUNK);
     let mut summary = ParseSummary::default();
     let mut idx = 0usize;
     walk_entries_only::<RawEntry, _>(path, |raw| {
+        if ctrl.as_ref().map(|c| c.should_cancel()).unwrap_or(false) {
+            return Err(AppError::internal("任务已取消"));
+        }
         let entry = norm.normalize(idx, raw);
         idx += 1;
         summary.total_files += 1;
@@ -1501,7 +1522,8 @@ pub async fn start_import(
         return Ok(Json(json!({ "job": fetch_job(&state.pool, job_id).await? })));
     }
 
-    // 完整导入：先建 job（解析与分批入库期间保持 pending），后台线程流式解析、异步分批写库
+    // 完整导入：先建 job，再交给后台任务流式解析、分批写库并继续秒传入库。
+    // HTTP 请求立即返回，避免客户端刷新/断开时处理 future 被取消，任务永久卡在 pending。
     let job_id = create_import_job(
         &state.pool,
         &target_id,
@@ -1516,19 +1538,77 @@ pub async fn start_import(
     )
     .await?;
 
+    if let Err(e) = spawn_import_job(&state, job_id, path.clone()) {
+        let msg = e.to_string();
+        let _ = sqlx::query(
+            "UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() WHERE id = $2",
+        )
+        .bind(&msg)
+        .bind(job_id)
+        .execute(&state.pool)
+        .await;
+        tmp.cleanup().await;
+        return Err(e);
+    }
+    Ok(Json(json!({ "job": fetch_job(&state.pool, job_id).await? })))
+}
+
+/// 后台解析秒传 JSON + 分批写入 miaochuan_items；返回是否应继续执行 run_import。
+async fn prepare_import(
+    state: &AppState,
+    job_id: i64,
+    ctrl: &Arc<JobControl>,
+    path: &FsPath,
+) -> AppResult<bool> {
+    let path_for_parse = path.to_path_buf();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ParseMsg>(4);
-    let path_for_parse = path.clone();
-    let handle = tokio::task::spawn_blocking(move || parse_for_import(&path_for_parse, tx));
+    let ctrl_for_parse = ctrl.clone();
+    let handle = tokio::task::spawn_blocking(move || parse_for_import(&path_for_parse, tx, Some(ctrl_for_parse)));
     let mut seq = 0i32;
     let mut summary: Option<ParseSummary> = None;
     let mut recv_err: Option<AppError> = None;
+    let mut known_total: usize = 0;
+    let mut canceled = false;
     loop {
         match rx.recv().await {
+            Some(ParseMsg::Meta {
+                total_files,
+                total_bytes,
+            }) => {
+                known_total = total_files;
+                let msg = format!("正在解析并入库：0/{total_files}");
+                let _ = sqlx::query(
+                    "UPDATE miaochuan_jobs SET total_files = $1, total_bytes = $2, message = $3, updated_at = now() \
+                     WHERE id = $4 AND status = 'pending'",
+                )
+                .bind(total_files as i64)
+                .bind(total_bytes)
+                .bind(&msg)
+                .bind(job_id)
+                .execute(&state.pool)
+                .await;
+            }
             Some(ParseMsg::Chunk(chunk)) => {
+                if ctrl.should_cancel() {
+                    canceled = true;
+                    break;
+                }
                 if let Err(e) = insert_items_chunk(&state.pool, job_id, &mut seq, &chunk).await {
                     recv_err = Some(e);
                     break;
                 }
+                let msg = if known_total > 0 {
+                    format!("正在解析并入库：{seq}/{known_total}")
+                } else {
+                    format!("正在解析并入库：{seq}")
+                };
+                let _ = sqlx::query(
+                    "UPDATE miaochuan_jobs SET message = $1, updated_at = now() WHERE id = $2 AND status = 'pending'",
+                )
+                .bind(&msg)
+                .bind(job_id)
+                .execute(&state.pool)
+                .await;
             }
             Some(ParseMsg::Done(s)) => summary = Some(s),
             None => break,
@@ -1536,32 +1616,29 @@ pub async fn start_import(
     }
     drop(rx);
     let joined = handle.await;
-    tmp.cleanup().await;
-
+    if canceled {
+        let _ = sqlx::query(
+            "UPDATE miaochuan_jobs SET status = 'canceled', message = '解析阶段已取消', finished_at = now(), updated_at = now() WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&state.pool)
+        .await;
+        return Ok(false);
+    }
     if let Some(e) = recv_err {
-        delete_job_row(&state.pool, job_id).await;
         return Err(e);
     }
     match joined {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            delete_job_row(&state.pool, job_id).await;
-            return Err(e);
-        }
-        Err(e) => {
-            delete_job_row(&state.pool, job_id).await;
-            return Err(AppError::internal(format!("解析任务失败：{e}")));
-        }
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(AppError::internal(format!("解析任务失败：{e}"))),
     }
     let Some(sum) = summary else {
-        delete_job_row(&state.pool, job_id).await;
         return Err(AppError::internal("解析未完成"));
     };
     if sum.valid_count == 0 {
-        delete_job_row(&state.pool, job_id).await;
         return Err(AppError::bad("JSON 中没有可导入的有效文件"));
     }
-
     let _ = sqlx::query(
         "UPDATE miaochuan_jobs SET total_files = $1, total_bytes = $2, processed = $3, skip_count = $4, message = '正在处理…', updated_at = now() WHERE id = $5",
     )
@@ -1572,17 +1649,48 @@ pub async fn start_import(
     .bind(job_id)
     .execute(&state.pool)
     .await;
+    Ok(true)
+}
 
-    if let Err(e) = spawn_job(&state, job_id, "import") {
-        let msg = e.to_string();
-        let _ = sqlx::query("UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() WHERE id = $2")
+/// 占用秒传运行槽并在后台完成「解析入库 → 秒传处理」，任务生命周期不绑定 HTTP 请求。
+fn spawn_import_job(state: &AppState, job_id: i64, path: PathBuf) -> AppResult<()> {
+    let ctrl = Arc::new(JobControl::new(job_id));
+    {
+        let mut guard = state.miaochuan.lock_active();
+        if guard.is_some() {
+            return Err(AppError::conflict("已有秒传任务正在进行中，请先等待完成或暂停/取消"));
+        }
+        *guard = Some(ctrl.clone());
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        let res = async {
+            let ready = prepare_import(&st, job_id, &ctrl, &path).await?;
+            if ready {
+                run_import(&st, job_id, ctrl.clone()).await?;
+            }
+            Ok::<(), AppError>(())
+        }
+        .await;
+        if let Err(e) = res {
+            tracing::warn!("miaochuan job {job_id} failed: {e}");
+            let msg = e.to_string();
+            let _ = sqlx::query(
+                "UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() \
+                 WHERE id = $2 AND status IN ('pending', 'running')",
+            )
             .bind(&msg)
             .bind(job_id)
-            .execute(&state.pool)
+            .execute(&st.pool)
             .await;
-        return Err(e);
-    }
-    Ok(Json(json!({ "job": fetch_job(&state.pool, job_id).await? })))
+        }
+        let _ = tokio::fs::remove_file(&path).await;
+        let mut guard = st.miaochuan.lock_active();
+        if guard.as_ref().map(|c| c.job_id) == Some(job_id) {
+            *guard = None;
+        }
+    });
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
