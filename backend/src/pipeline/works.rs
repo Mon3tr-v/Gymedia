@@ -700,6 +700,11 @@ async fn resolve_episode_group(
     None
 }
 
+/// 未知上映/播出日期视为「未上映/未播出」（不计缺失）；只有明确日期且不晚于今天才算已发布。
+fn released_on(air: Option<NaiveDate>, today: NaiveDate) -> bool {
+    matches!(air, Some(d) if d <= today)
+}
+
 pub async fn sync_tv_items(
     state: &AppState,
     tctx: &TmdbSyncCtx<'_>,
@@ -724,10 +729,7 @@ async fn sync_tv_items_from_group(
     let mut matched: HashSet<i64> = HashSet::new();
     for ge in &wanted {
         let air = ge.air_date;
-        let released_now = match air {
-            Some(d) => d <= tctx.today,
-            None => true,
-        };
+        let released_now = released_on(air, tctx.today);
         let title = ge.title.clone();
         let label = format!("S{:02}E{:02} {}", ge.season, ge.episode, title);
         if let Some(item) = existing.iter().find(|i| {
@@ -737,11 +739,12 @@ async fn sync_tv_items_from_group(
         }) {
             matched.insert(item.id);
             let newly = !item.released && released_now;
-            let released = item.released || released_now;
+            let released = if air.is_none() { false } else { item.released || released_now };
             if newly
                 || item.tmdb_id != Some(ge.tmdb_episode_id)
                 || item.title != title
                 || item.air_date != air
+                || item.released != released
             {
                 sqlx::query(
                     "UPDATE work_items SET tmdb_id = $1, title = $2, air_date = $3, released = $4, updated_at = now() WHERE id = $5",
@@ -815,10 +818,7 @@ async fn sync_tv_items_standard(
         };
         for ep in &sd.episodes {
             let air = tmdb::parse_date(&ep.air_date);
-            let released_now = match air {
-                Some(d) => d <= tctx.today,
-                None => true,
-            };
+            let released_now = released_on(air, tctx.today);
             let title = if ep.name.trim().is_empty() {
                 format!("第{}集", ep.episode_number)
             } else {
@@ -831,8 +831,13 @@ async fn sync_tv_items_standard(
                     && i.episode_number == Some(ep.episode_number)
             }) {
                 let newly = !item.released && released_now;
-                let released = item.released || released_now;
-                if newly || item.tmdb_id != Some(ep.id) || item.title != title || item.air_date != air {
+                let released = if air.is_none() { false } else { item.released || released_now };
+                if newly
+                    || item.tmdb_id != Some(ep.id)
+                    || item.title != title
+                    || item.air_date != air
+                    || item.released != released
+                {
                     sqlx::query(
                         "UPDATE work_items SET tmdb_id = $1, title = $2, air_date = $3, released = $4, updated_at = now() WHERE id = $5",
                     )
@@ -915,10 +920,7 @@ pub async fn sync_collection_items(
                 part.original_title.clone(),
             )
         };
-        let released_now = match rel_date {
-            Some(d) => d <= tctx.today,
-            None => true,
-        };
+        let released_now = released_on(rel_date, tctx.today);
         let final_title = if title.trim().is_empty() {
             part.title.clone()
         } else {
@@ -934,8 +936,8 @@ pub async fn sync_collection_items(
         );
         if let Some(item) = existing_item {
             let newly = !item.released && released_now;
-            let released = item.released || released_now;
-            if newly || item.title != final_title || item.air_date != rel_date {
+            let released = if rel_date.is_none() { false } else { item.released || released_now };
+            if newly || item.title != final_title || item.air_date != rel_date || item.released != released {
                 sqlx::query(
                     "UPDATE work_items SET title = $1, air_date = $2, released = $3, updated_at = now() WHERE id = $4",
                 )
@@ -1014,13 +1016,10 @@ pub async fn refresh_work(state: &AppState, work_id: i64) -> AppResult<SyncSumma
         "movie" => {
             let d = tmdb.movie_detail(work.tmdb_id).await?;
             let rel_date = d.regional_release_date(tctx.region);
-            let released_now = match rel_date {
-                Some(x) => x <= today,
-                None => true,
-            };
+            let released_now = released_on(rel_date, today);
             let items = get_items(&state.pool, work_id).await?;
             if let Some(item) = items.first() {
-                if !item.released && released_now {
+                if released_now && !item.released {
                     sqlx::query(
                         "UPDATE work_items SET released = true, air_date = COALESCE($1, air_date), updated_at = now() WHERE id = $2",
                     )
@@ -1029,6 +1028,15 @@ pub async fn refresh_work(state: &AppState, work_id: i64) -> AppResult<SyncSumma
                     .execute(&state.pool)
                     .await?;
                     summary.newly_released.push(d.title.clone());
+                } else if !released_now && item.released {
+                    // 上映日期缺失/被延后到未来：回退为未上映，避免误计缺失
+                    sqlx::query(
+                        "UPDATE work_items SET released = false, air_date = $1, updated_at = now() WHERE id = $2",
+                    )
+                    .bind(rel_date)
+                    .bind(item.id)
+                    .execute(&state.pool)
+                    .await?;
                 }
             }
         }
@@ -1167,6 +1175,15 @@ mod tests {
         );
         assert_eq!(items[0].air_date, NaiveDate::from_ymd_opt(2023, 12, 31));
         assert_eq!(items[3].air_date, NaiveDate::from_ymd_opt(2024, 1, 4));
+    }
+
+    #[test]
+    fn unknown_air_date_counts_as_unreleased() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert!(!released_on(None, today));
+        assert!(!released_on(NaiveDate::from_ymd_opt(2026, 12, 24), today));
+        assert!(released_on(NaiveDate::from_ymd_opt(2026, 12, 23), today));
+        assert!(released_on(NaiveDate::from_ymd_opt(2024, 4, 9), today));
     }
 
     #[test]

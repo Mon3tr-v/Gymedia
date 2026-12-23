@@ -11,8 +11,8 @@
 ## 2. 关键属性
 
 - `released`：是否已上映/已播出。
-  - 电影：按所选 TMDB 地区（默认 `CN`，可配）的 release_dates 取最早上映日；无地区数据回退 `release_date`；仍为空按已上映处理。
-  - 剧集：`air_date <= 今天`；`air_date` 为空按已播出处理。
+  - 电影：按所选 TMDB 地区（默认 `CN`，可配）的 release_dates 取最早上映日；无地区数据回退 `release_date`；仍为空按未上映处理（不计缺失）。
+  - 剧集：`air_date <= 今天`；`air_date` 为空按未播出处理（不计缺失）。
 - `ignored`：用户手动忽略（缺失条目可忽略；忽略季 = 批量忽略该季所有缺失条目）。
 - `present`：是否已有关联的媒体文件。
 
@@ -41,7 +41,7 @@ complete  = missing 为空
 ```
 
 - 文件落盘时根据完整度直接写入 `incomplete` 或 `staging` 目录，并记录作品顶层目录的云盘 `folder_id`。
-- 非 `library` 作品每次完整度变化（忽略/取消忽略、刷新同步）都会调用 `sync_work_location`：完整 → `staged`，不完整 → `incomplete`，状态变化时移动作品顶层文件夹；目标目录若已有同名文件夹则合并移动子项。
+- 非 `library` 作品每次完整度变化（忽略/取消忽略、刷新同步）都会调用 `sync_work_location`：完整 → `staged`，不完整 → `incomplete`，状态变化时移动作品顶层文件夹；目标目录若已有同名文件夹则合并移动子项。归位落盘过程中（如补齐最后一个缺失集）作品状态发生变化时，也会同步更新该作品下所有已有媒体文件的状态，避免混合残留旧状态。
 - `library` 作品不再参与自动流转，也不会被刷新任务改动。
 - 合并/移动完成后清理空目录（不清理流转目录本身）。
 
@@ -50,7 +50,7 @@ complete  = missing 为空
 定时任务（启动后 30 秒首次执行，之后每 `refreshHours` 小时，默认 6h）以及 `POST /api/works/refresh` 手动触发，范围：所有非 `library` 作品。
 
 1. 对每个作品重新拉取 TMDB：
-   - 剧集：重新获取全部季（含新季）及每季集列表，补齐新增条目，更新 `air_date / released`（`released` 只会从 false 变为 true，不回退）；
+   - 剧集：重新获取全部季（含新季）及每季集列表，补齐新增条目，更新 `air_date / released`（未来新增为 true 时才提醒；日期变为空或未来时回退为 false）；
    - 合集：重新获取 `parts`，补齐新增电影，按地区判断是否已上映；
    - 单部电影：重新判断是否已上映；
 2. 任何 `released: false → true` 的条目、或新增条目 → 写 `alerts` 表并置 `works.needs_attention = true`，SSE 推送 `alert`；

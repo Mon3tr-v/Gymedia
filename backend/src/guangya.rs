@@ -101,7 +101,14 @@ fn api_message(v: &Value) -> String {
 
 /// 接口返回是否算成功：显式把限流码/限流文案判为失败（即使 msg 为空）。
 fn api_response_ok(code: i64, msg: &str) -> bool {
-    if code == 127 || code == 429 || msg.contains("频繁") || msg.contains("稍后重试") {
+    let low = msg.to_lowercase();
+    if code == 127
+        || code == 429
+        || msg.contains("频繁")
+        || msg.contains("稍后重试")
+        || low.contains("too many requests")
+        || low.contains("rate limit")
+    {
         return false;
     }
     code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success")
@@ -115,6 +122,9 @@ fn is_retryable_upstream(err: &AppError) -> bool {
     let lower = msg.to_lowercase();
     lower.contains("频繁")
         || lower.contains("稍后重试")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("http 429")
         || lower.contains("code 127")
         || lower.contains("code 429")
         || lower.contains("请求失败")

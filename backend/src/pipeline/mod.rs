@@ -1084,10 +1084,7 @@ async fn process_movie(
         classify::classify(&ctx.classification.movie, &classify_input).unwrap_or_default();
     let rel_date = detail.regional_release_date(&ctx.region);
     let year = rel_date.map(|d| d.year());
-    let released_now = match rel_date {
-        Some(d) => d <= ctx.today,
-        None => true,
-    };
+    let released_now = matches!(rel_date, Some(d) if d <= ctx.today);
     let tctx = TmdbSyncCtx {
         tmdb: &ctx.tmdb,
         region: &ctx.region,
@@ -1635,6 +1632,16 @@ async fn place_and_finish(
         .bind(plan.work_id)
         .execute(&state.pool)
         .await?;
+        // 作品状态发生变化（如第 N 个文件补齐后 incomplete → staged）时，同步同作品已有媒体文件状态
+        if work.status != desired_status {
+            sqlx::query(
+                "UPDATE media_files SET status = $1, updated_at = now() WHERE work_id = $2 AND status <> $1",
+            )
+            .bind(desired_status)
+            .bind(plan.work_id)
+            .execute(&state.pool)
+            .await?;
+        }
 
         log_activity(
             state,

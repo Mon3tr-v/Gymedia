@@ -60,7 +60,13 @@ const DEFAULT_MIN_INTERVAL_MS: u64 = 45;
 const FLUSH_ROWS: usize = 32;
 const FLUSH_INTERVAL_MS: u64 = 400;
 
-// 限流桶按接口操作维度划分（不同接口路径在光鸭侧独立计数，可并行互不占配额）
+// 限流桶按接口操作维度划分（不同接口路径在光鸭侧独立计数，可并行互不占配额）。
+// 光鸭官方开放平台文档（https://app.guangyapan.com/pan/docs/open-api 第10节）：
+// 接口按 IP 限流，官方 OpenAPI 的 get_file_list / get_task_status 为 5 次/秒/IP，
+// get_file_detail / create_dir / rename / move_file / get_res_center_token /
+// delete_upload_task 等为 2 次/秒/IP；超限返回 HTTP 429 或 HTTP 200 + code=127。
+// 本模块调用的是 C 端接口（/userres/...），实测同一接口可到约 20 次/秒，
+// 因此默认仍用 MIAOCHUAN_MIN_INTERVAL_MS=45ms；若改用官方 /openapi 端点，应调至 >=500ms（列表/任务状态 >=200ms）。
 const BUCKET_TOKEN: &str = "get_res_center_token";
 const BUCKET_CREATE_DIR: &str = "create_dir";
 const BUCKET_DELETE_TASK: &str = "delete_upload_task";
@@ -76,6 +82,7 @@ struct BucketState {
     next_slot: tokio::time::Instant,
     interval: Duration,
     ok_run: u32,
+    rate_hits: u32,
 }
 
 /// 按接口路径分桶的自适应限流器：每个接口独立按间隔均匀放行；某接口遇 127 时只冷却并降速该桶，
@@ -105,6 +112,7 @@ impl RateLimiter {
                     next_slot: tokio::time::Instant::now(),
                     interval: self.init_interval,
                     ok_run: 0,
+                    rate_hits: 0,
                 }))
             })
             .clone()
@@ -125,11 +133,14 @@ impl RateLimiter {
         }
     }
 
-    /// 该接口命中限流：只暂停/降速这个接口桶（冷却 1.05s，间隔 ×1.25）。
+    /// 该接口命中限流：只暂停/降速这个接口桶（指数退避 1s→2s→4s→8s，间隔 ×1.25，上限 3 倍）。
     async fn on_rate_limited(&self, key: &'static str) {
         let bucket = self.bucket(key).await;
         let mut st = bucket.lock().await;
-        let until = tokio::time::Instant::now() + Duration::from_millis(1050);
+        st.rate_hits = st.rate_hits.saturating_add(1);
+        let shift = (st.rate_hits.saturating_sub(1)).min(3);
+        let backoff_ms = (1050u64.saturating_mul(1u64 << shift)).min(8000);
+        let until = tokio::time::Instant::now() + Duration::from_millis(backoff_ms);
         if st.next_slot < until {
             st.next_slot = until;
         }
@@ -140,13 +151,14 @@ impl RateLimiter {
         st.ok_run = 0;
     }
 
-    /// 成功后累计，连续稳定 100 次时把间隔回调 2ms（不低于初始间隔）。
+    /// 成功后累计，连续稳定 100 次时把间隔回调 2ms（不低于初始间隔）；并清零连续限流计数。
     async fn on_success(&self, key: &'static str) {
+        let bucket = self.bucket(key).await;
+        let mut st = bucket.lock().await;
+        st.rate_hits = 0;
         if self.init_interval == self.max_interval {
             return;
         }
-        let bucket = self.bucket(key).await;
-        let mut st = bucket.lock().await;
         if st.interval > self.init_interval {
             st.ok_run += 1;
             if st.ok_run >= 100 {
@@ -2264,6 +2276,18 @@ async fn list_dir_names(state: &AppState, rate: &RateLimiter, dir_id: &str) -> R
                     break json_data_obj(&val);
                 }
                 Err(e) => {
+                    let es = e.to_string();
+                    if is_rate_limited_error_text(&es) {
+                        rate_hits += 1;
+                        if rate_hits == 1 {
+                            tracing::warn!("miaochuan get_file_list rate limited (upstream: {es}), cooling down bucket");
+                        }
+                        if rate_hits < 8 {
+                            rate.on_rate_limited(BUCKET_LIST).await;
+                            continue;
+                        }
+                        return Err(format!("目录列表限流重试失败：{es}"));
+                    }
                     net_attempts += 1;
                     if net_attempts >= 4 {
                         return Err(format!("读取目录列表失败：{e}"));
@@ -2308,6 +2332,21 @@ enum FlashOutcome {
 /// 光鸭的请求限流响应：code=127 / 429 或提示「操作过于频繁 / 请稍后重试」。
 fn is_rate_limited(code: i64, msg: &str) -> bool {
     code == 127 || code == 429 || msg.contains("频繁") || msg.contains("稍后重试")
+}
+
+/// 上游错误文本是否属于限频（官方文档：HTTP 429 或 HTTP 200 + code=127）。
+fn is_rate_limited_error_text(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("操作过于频繁")
+        || low.contains("操作频繁")
+        || low.contains("稍后重试")
+        || low.contains("too many requests")
+        || low.contains("rate limit")
+        || low.contains("code=127")
+        || low.contains("code=429")
+        || low.contains("code 127")
+        || low.contains("code 429")
+        || low.contains("http 429")
 }
 
 /// 用一组候选请求体尝试一次秒传令牌调用（MD5 或 GCID）；限流/网络错误自动重试。
@@ -2378,7 +2417,21 @@ async fn attempt_token_once(
                 return FlashOutcome::Failed { detail };
             }
             Err(e) => {
-                last_err = Some(e.to_string());
+                let es = e.to_string();
+                if is_rate_limited_error_text(&es) {
+                    rate_hits += 1;
+                    if rate_hits == 1 {
+                        tracing::warn!("miaochuan token rate limited (upstream: {es}), cooling down bucket");
+                    }
+                    if rate_hits < 8 {
+                        rate.on_rate_limited(BUCKET_TOKEN).await;
+                        continue;
+                    }
+                    return FlashOutcome::Failed {
+                        detail: format!("操作过于频繁，限流重试仍失败：{es}"),
+                    };
+                }
+                last_err = Some(es);
                 net_attempts += 1;
                 if net_attempts >= 5 {
                     break;
@@ -2467,7 +2520,10 @@ async fn flush_delete_tasks(state: &AppState, rate: &RateLimiter, queue: &Delete
                     rate.on_success(BUCKET_DELETE_TASK).await;
                     break;
                 }
-                Err(_) => {
+                Err(e) => {
+                    if is_rate_limited_error_text(&e.to_string()) {
+                        rate.on_rate_limited(BUCKET_DELETE_TASK).await;
+                    }
                     if attempt == 4 {
                         break;
                     }
@@ -2917,6 +2973,18 @@ async fn copy_file_create(
                 return Ok(task_id);
             }
             Err(e) => {
+                let es = e.to_string();
+                if is_rate_limited_error_text(&es) {
+                    rate_hits += 1;
+                    if rate_hits == 1 {
+                        tracing::warn!("miaochuan copy_file rate limited (upstream: {es}), cooling down bucket");
+                    }
+                    if rate_hits < 8 {
+                        rate.on_rate_limited(BUCKET_COPY_FILE).await;
+                        continue;
+                    }
+                    return Err(AppError::upstream(format!("云端复制限流重试失败：{es}")));
+                }
                 net_attempts += 1;
                 if net_attempts >= 4 {
                     return Err(e);
@@ -2987,8 +3055,11 @@ async fn wait_copy_task(
                     }));
                 }
             }
-            Err(_) => {
-                // 网络/临时错误：继续轮询直到超时
+            Err(e) => {
+                // 网络/临时错误：继续轮询直到超时；HTTP 429 同步冷却任务状态桶
+                if is_rate_limited_error_text(&e.to_string()) {
+                    rate.on_rate_limited(BUCKET_TASK_STATUS).await;
+                }
             }
         }
     }
@@ -3882,6 +3953,15 @@ mod tests {
         assert_eq!(c.miss, 1);
         assert_eq!(c.skip, 2);
         assert_eq!(c.fail, 1);
+    }
+
+    #[test]
+    fn rate_limit_error_text_recognizes_http_429_and_business_codes() {
+        assert!(is_rate_limited_error_text("光鸭接口 x 失败: HTTP 429 Too Many Requests"));
+        assert!(is_rate_limited_error_text("光鸭接口 x 失败: 操作过于频繁，请稍后重试"));
+        assert!(is_rate_limited_error_text("upstream code=127"));
+        assert!(!is_rate_limited_error_text("读取目录列表失败：文件不存在（code=146）"));
+        assert!(!is_rate_limited_error_text("connection reset by peer"));
     }
 
     #[test]
