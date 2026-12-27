@@ -11,6 +11,10 @@ pub struct ParsedMedia {
     pub title_queries: Vec<String>,
     pub year: Option<i32>,
     pub season: Option<i32>,
+    /// 季号是否来自文件名/目录中的显式标记（Season 2 / S2 / 第2季 / 2nd Season 等）。
+    /// false 表示仅因检测到集号而默认成 S01，可被父目录季标覆盖。
+    #[serde(default)]
+    pub season_explicit: bool,
     pub episode: Option<i32>,
     pub episode_end: Option<i32>,
     /// "tv" when episode info was detected, otherwise "movie".
@@ -23,13 +27,34 @@ static RE_S_EP: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)s(\d{1,2})[\s._-]*e(\d{1,3})(?:(?:[-~]|[\s._-]*e)[\s._-]*e?(\d{1,3}))?").unwrap()
 });
 static RE_X_EP: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:^|[^\d])(\d{1,2})x(\d{2,3})(?:[^\d]|$)").unwrap());
-static RE_CN_SEASON: Lazy<Regex> = Lazy::new(|| Regex::new(r"第\s*(\d{1,2})\s*季").unwrap());
-static RE_CN_EP: Lazy<Regex> = Lazy::new(|| Regex::new(r"第\s*(\d{1,4})\s*[集话話期]").unwrap());
+static RE_CN_SEASON: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"第\s*(\d{1,2})\s*(?:季|期|クール)").unwrap());
+static RE_BRACKET_CN_SEASON: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[\[\(（【]\s*(\d{1,2})\s*(?:期|クール)\s*[\]\)）】]").unwrap());
+static RE_CN_EP: Lazy<Regex> = Lazy::new(|| Regex::new(r"第\s*(\d{1,4})\s*([集话話期])").unwrap());
 static RE_EP_ONLY: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])ep?[\s._-]?(\d{1,3})(?:[^a-z0-9]|$)").unwrap());
 /// 独立季标（不带集号），如 `Komi-san S2 [13]`、`Show.S2.01`、`Show S1 [Ma10p_1080p]`
-static RE_STANDALONE_SEASON: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])s(\d{1,2})(?:$|[\s._\-\]\)])").unwrap());
+static RE_STANDALONE_SEASON: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])s(\d{1,2})(?:v\d+)?(?:$|[\s._\-\]\)）】\[])").unwrap()
+});
+/// 英文季标：`Season 2` / `Season.02` / `Season_2` / `Season: 2` / `Season 2: Part 1`
+static RE_SEASON_WORD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])season[\s._\-:]*(\d{1,2})(?:[\s._\-:]*(?:part|cour|pt)[\s._\-]*\d{1,2})?(?:$|[\s._\-\]\)）】\[])")
+        .unwrap()
+});
+/// 序数季标：`2nd Season` / `3rd Season` / `1st Season`
+static RE_SEASON_ORDINAL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])(\d{1,2})(?:st|nd|rd|th)[\s._\-]*season(?:$|[\s._\-\]\)）】\[])").unwrap()
+});
+/// 英文数词季标：`Second Season` / `Third Season`
+static RE_SEASON_WORD_ORD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)[\s._\-]*season(?:$|[\s._\-\]\)）】\[])").unwrap()
+});
+/// 罗马数字季标：`Season II`
+static RE_SEASON_ROMAN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])season[\s._\-]*([ivx]{1,4})(?:$|[\s._\-\]\)）】\[])").unwrap()
+});
 static RE_BRACKET_NUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(\d{1,3})(?:v\d)?\]").unwrap());
 static RE_BRACKETS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\[[^\]]*\]|\([^)]*\)|（[^）]*）|【[^】]*】|\{[^}]*\}").unwrap()
@@ -163,6 +188,119 @@ pub fn folder_title_queries(folder_name: &str) -> Vec<String> {
         .collect()
 }
 
+/// 中文集号：优先 `第N集/话/話`；只有 `第N期` 时才按集处理（`第2期` 优先视为季号）。
+fn cn_episode(text: &str) -> Option<i32> {
+    let mut fallback: Option<i32> = None;
+    for c in RE_CN_EP.captures_iter(text) {
+        let Ok(n) = c[1].parse::<i32>() else { continue };
+        if &c[2] == "期" {
+            if fallback.is_none() {
+                fallback = Some(n);
+            }
+        } else {
+            return Some(n);
+        }
+    }
+    fallback
+}
+
+fn roman_to_i32(raw: &str) -> Option<i32> {
+    let mut total = 0i32;
+    let mut prev = 0i32;
+    for ch in raw.to_ascii_uppercase().chars().rev() {
+        let v = match ch {
+            'I' => 1,
+            'V' => 5,
+            'X' => 10,
+            _ => return None,
+        };
+        if v < prev {
+            total -= v;
+        } else {
+            total += v;
+            prev = v;
+        }
+    }
+    (1..=99).contains(&total).then_some(total)
+}
+
+fn word_ordinal_to_i32(word: &str) -> Option<i32> {
+    match word.to_ascii_lowercase().as_str() {
+        "first" => Some(1),
+        "second" => Some(2),
+        "third" => Some(3),
+        "fourth" => Some(4),
+        "fifth" => Some(5),
+        "sixth" => Some(6),
+        "seventh" => Some(7),
+        "eighth" => Some(8),
+        "ninth" => Some(9),
+        "tenth" => Some(10),
+        _ => None,
+    }
+}
+
+/// 从文本（文件名或目录名）检测显式季号标记，返回 0..=99 的季号。
+/// 支持：Season 2 / Season.02 / S2 / S02 / 2nd Season / Second Season / Season II /
+/// 第2季 / 第2期 / 第2クール / [2期]。
+pub fn season_marker_in(text: &str) -> Option<i32> {
+    let valid = |n: i32| (0..=99).contains(&n);
+    if let Some(c) = RE_SEASON_WORD.captures(text) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if valid(n) {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(c) = RE_SEASON_ORDINAL.captures(text) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if valid(n) {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(c) = RE_SEASON_WORD_ORD.captures(text) {
+        if let Some(n) = word_ordinal_to_i32(&c[1]) {
+            return Some(n);
+        }
+    }
+    if let Some(c) = RE_SEASON_ROMAN.captures(text) {
+        if let Some(n) = roman_to_i32(&c[1]) {
+            return Some(n);
+        }
+    }
+    if let Some(c) = RE_CN_SEASON.captures(text) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if valid(n) {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(c) = RE_BRACKET_CN_SEASON.captures(text) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if valid(n) {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(c) = RE_STANDALONE_SEASON.captures(text) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if valid(n) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// 从路径中的目录名继承季号（由近及远；仅当文件名没有显式季标时使用）。
+pub fn season_from_path(path: &str) -> Option<i32> {
+    path.split(['/', '\\'])
+        .filter(|seg| !seg.trim().is_empty())
+        .rev()
+        .find_map(season_marker_in)
+}
+
 pub fn parse_filename(stem: &str) -> ParsedMedia {
     let raw = stem.trim().to_string();
     let mut out = ParsedMedia {
@@ -191,13 +329,11 @@ pub fn parse_filename(stem: &str) -> ParsedMedia {
     }
 
     // ---------- season / episode ----------
-    let standalone_season: Option<i32> = RE_STANDALONE_SEASON
-        .captures(&work)
-        .and_then(|c| c[1].parse::<i32>().ok())
-        .filter(|n| (1..=99).contains(n));
+    let detected_season: Option<i32> = season_marker_in(&work);
     let mut detect_removals: Vec<(usize, usize)> = Vec::new();
     if let Some(cap) = RE_S_EP.captures(&work) {
         out.season = cap[1].parse().ok();
+        out.season_explicit = out.season.is_some();
         out.episode = cap[2].parse().ok();
         if let Some(end) = cap.get(3) {
             out.episode_end = end.as_str().parse().ok();
@@ -206,25 +342,31 @@ pub fn parse_filename(stem: &str) -> ParsedMedia {
         detect_removals.push((whole.start(), whole.end()));
     } else if let Some(cap) = RE_X_EP.captures(&work) {
         out.season = cap[1].parse().ok();
+        out.season_explicit = out.season.is_some();
         out.episode = cap[2].parse().ok();
-        let m = cap.get(0).unwrap();
-        // keep the boundary chars
         let s = cap.get(1).unwrap().start();
         let e = cap.get(2).unwrap().end();
         detect_removals.push((s, e));
-        let _ = m;
     } else {
-        let cn_season = RE_CN_SEASON.captures(&work).and_then(|c| c[1].parse::<i32>().ok());
-        let cn_ep = RE_CN_EP.captures(&work).and_then(|c| c[1].parse::<i32>().ok());
-        if cn_ep.is_some() {
-            out.season = cn_season.or(standalone_season).or(Some(1));
-            out.episode = cn_ep;
+        let cn_ep = cn_episode(&work);
+        let episode = if cn_ep.is_some() {
+            cn_ep
         } else if let Some(cap) = RE_EP_ONLY.captures(&work) {
-            out.season = standalone_season.or(Some(1));
-            out.episode = cap[1].parse().ok();
-        } else if let Some(ep) = parse_bracket_episode(&work) {
-            out.season = standalone_season.or(Some(1));
-            out.episode = Some(ep);
+            cap[1].parse().ok()
+        } else {
+            parse_bracket_episode(&work)
+        };
+        if episode.is_some() {
+            if let Some(season) = detected_season {
+                out.season = Some(season);
+                out.season_explicit = true;
+            } else {
+                out.season = Some(1);
+            }
+            out.episode = episode;
+        } else if let Some(season) = detected_season {
+            out.season = Some(season);
+            out.season_explicit = true;
         }
     }
     if out.episode.is_some() {
@@ -257,8 +399,13 @@ pub fn parse_filename(stem: &str) -> ParsedMedia {
     let mut title_src = work.clone();
     // remove episode/season patterns from the title source
     title_src = RE_S_EP.replace_all(&title_src, " ").to_string();
+    title_src = RE_SEASON_ORDINAL.replace_all(&title_src, " ").to_string();
+    title_src = RE_SEASON_WORD_ORD.replace_all(&title_src, " ").to_string();
+    title_src = RE_SEASON_WORD.replace_all(&title_src, " ").to_string();
+    title_src = RE_SEASON_ROMAN.replace_all(&title_src, " ").to_string();
     title_src = RE_STANDALONE_SEASON.replace_all(&title_src, " ").to_string();
     title_src = RE_CN_SEASON.replace_all(&title_src, " ").to_string();
+    title_src = RE_BRACKET_CN_SEASON.replace_all(&title_src, " ").to_string();
     title_src = RE_CN_EP.replace_all(&title_src, " ").to_string();
     title_src = RE_EP_ONLY.replace_all(&title_src, " ").to_string();
     // remove bracketed tags
@@ -432,12 +579,72 @@ mod tests {
     }
 
     #[test]
+    fn season_word_and_notation_variants() {
+        let cases = [
+            ("[VCB-Studio] Tate no Yuusha no Nariagari Season 2 [01][Ma10p_1080p]", 2, 1),
+            ("[VCB-Studio] Some Show Season.02 [05][Ma10p_1080p]", 2, 5),
+            ("[VCB-Studio] Some Show Season 2: Part 1 [03][Ma10p_1080p]", 2, 3),
+            ("Show_Name_Season_3 [07][1080p]", 3, 7),
+            ("[Group] Show S02 [12][Ma10p_1080p]", 2, 12),
+            ("[Group] Show 2nd Season [03][1080p]", 2, 3),
+            ("[Group] Show 3rd Season [04][1080p]", 3, 4),
+            ("[Group] Show Second Season [06][1080p]", 2, 6),
+            ("[Group] Show Fourth Season [08][1080p]", 4, 8),
+            ("[Group] Show Season II [09][1080p]", 2, 9),
+            ("某动画 第2期 第05话", 2, 5),
+            ("某动画 第3季 第07集", 3, 7),
+            ("[Group] 某动画 [2期] [11][1080p]", 2, 11),
+        ];
+        for (name, want_season, want_ep) in cases {
+            let p = parse_filename(name);
+            assert_eq!(p.kind_hint, "tv", "{name}");
+            assert_eq!(p.season, Some(want_season), "{name} season");
+            assert_eq!(p.episode, Some(want_ep), "{name} ep");
+            assert!(p.season_explicit, "{name} explicit");
+            assert!(
+                !p.title.to_ascii_lowercase().contains("season"),
+                "{name} title={}",
+                p.title
+            );
+            assert!(!p.title.contains("第2期") && !p.title.contains("第3季"), "{name} title={}", p.title);
+        }
+        let p = parse_filename("[VCB-Studio] Tate no Yuusha no Nariagari Season 2 [01][Ma10p_1080p]");
+        assert_eq!(p.title, "Tate no Yuusha no Nariagari");
+        let p = parse_filename("[Group] Show S02 [12][Ma10p_1080p]");
+        assert_eq!(p.title, "Show");
+    }
+
+    #[test]
+    fn season_marker_in_and_season_from_path() {
+        assert_eq!(season_marker_in("Show Season 2 [Ma10p]"), Some(2));
+        assert_eq!(season_marker_in("[VCB-Studio] Dandadan S2 [Ma10p_1080p]"), Some(2));
+        assert_eq!(season_marker_in("[2期] 某动画"), Some(2));
+        assert_eq!(season_marker_in("Season 00"), Some(0));
+        assert_eq!(season_marker_in("Season 01"), Some(1));
+        assert_eq!(season_marker_in("Some Show"), None);
+        assert_eq!(
+            season_from_path("/inbox/[VCB-Studio] Tate no Yuusha no Nariagari Season 2 [Ma10p_1080p]"),
+            Some(2)
+        );
+        assert_eq!(
+            season_from_path("/inbox/[Nekomoe kissaten&VCB-Studio] Dandadan S2 [Ma10p_1080p]"),
+            Some(2)
+        );
+        assert_eq!(season_from_path("/inbox/Some Show"), None);
+        // 普通季无显式标记时不应把默认 S01 视为显式；可被目录 S2 覆盖
+        let p = parse_filename("[Nekomoe kissaten&VCB-Studio] Dandadan [13][Ma10p_1080p]");
+        assert_eq!(p.season, Some(1));
+        assert!(!p.season_explicit);
+    }
+
+    #[test]
     fn folder_title_queries_extracts_full_release_title() {
         let qs = folder_title_queries(
             "[Nekomoe kissaten&VCB-Studio] Komi-san wa, Komyushou Desu. S2 [Ma10p_1080p]",
         );
         assert!(qs.iter().any(|q| q == "Komi-san wa, Komyushou Desu"), "{qs:?}");
         assert!(folder_title_queries("Season 01").is_empty());
+        assert!(folder_title_queries("Season 2").is_empty());
         assert!(folder_title_queries("SPs").is_empty());
     }
 }

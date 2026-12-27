@@ -7,7 +7,7 @@
 - 给 Emby 挂载同一个宿主机 `./data`（建议也挂载为 `/data`，与默认路径映射一致；不同路径时在「设置 → STRM 与播放 → Emby 数据目录」填写 Emby 内路径）。
 - 内置 Emby 反代监听后端容器 `8099`，Compose 映射宿主机 `${EMBY_PROXY_PORT:-8099}:8099`；客户端连接该端口（或用 Nginx 以 HTTPS 反代到它）即可触发 302。
 - 前端 Nginx 已把 `/playgy/` 反代到后端公开播放网关；`baseUrl` 填 Emby 与播放器都能访问的地址（如 `http://<主机>:3000` 或 HTTPS 域名）。
-- 可选环境变量：`EMBY_PROXY_PORT`（宿主机反代端口，默认 8099）。
+- 可选环境变量：`EMBY_PROXY_PORT`（宿主机反代端口，默认 8099）；`GUANGYA_MIN_INTERVAL_MS`（光鸭 API 全局最小请求间隔毫秒，默认 `60` ≈ 16.7 req/s，并发扫描/重匹配/删除共享同一全局限速器，范围上限 5000，`0` 表示关闭）。
 
 ## 1. Docker Compose（推荐）
 
@@ -42,6 +42,7 @@ docker compose up -d --build
 | `JWT_SECRET` | 是 | 管理员 JWT 签名密钥 |
 | `APP_PORT` | 否，默认 `3000` | 应用对外端口（容器内 nginx 80：前端 + API + /playgy） |
 | `FONT_DIR` | 否，默认 `./fonts` | 宿主机本地字体目录，只读映射到容器 `/fonts`（用于 ASS 字幕内嵌字体）；可写绝对路径如 `D:/Fonts` 或 `/mnt/fonts` |
+| `GUANGYA_MIN_INTERVAL_MS` | 否，默认 `60` | 光鸭 API 全局最小请求间隔（毫秒）；所有读写接口共用全局限速槽，命中 127/429 时还会全局冷却 1s；调大可进一步降低限流风险，`0` 关闭 |
 | `POSTGRES_USER/PASSWORD/DB` | 否，默认 `gymedia` | 数据库凭据 |
 
 ## 2. 首次使用流程

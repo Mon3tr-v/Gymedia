@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
 use crate::guangya::{CloudFile, GuangyaManager};
@@ -11,16 +12,38 @@ pub struct EnsuredPath {
     pub leaf_id: String,
 }
 
-/// 扫描内目录查找缓存：`(父目录 id, 名称小写) -> 目录 id`。
-/// 仅在单次扫描中复用，避免每集重复列出分类目录 / 作品目录 / 季目录。
-#[derive(Default)]
+const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct CachedDir {
+    id: String,
+    expires_at: Instant,
+}
+
+/// 目录查找缓存：`(父目录 id, 名称小写) -> 目录 id`。
+/// 扫描使用独立实例；单条重匹配/重试共享 AppState 中的进程级实例（带 TTL 与显式失效），
+/// 避免每个任务重新列出分类目录 / 作品目录 / 季目录。
 pub struct DirCache {
-    map: Mutex<HashMap<(String, String), String>>,
+    map: Mutex<HashMap<(String, String), CachedDir>>,
+    ttl: Duration,
+}
+
+impl Default for DirCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DirCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_ttl(DEFAULT_DIR_CACHE_TTL)
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            ttl,
+        }
     }
 
     fn key(parent_id: &str, name: &str) -> (String, String) {
@@ -28,8 +51,16 @@ impl DirCache {
     }
 
     fn get(&self, parent_id: &str, name: &str) -> Option<String> {
-        let guard = self.map.lock().ok()?;
-        guard.get(&Self::key(parent_id, name)).cloned()
+        let key = Self::key(parent_id, name);
+        let mut guard = self.map.lock().ok()?;
+        match guard.get(&key) {
+            Some(entry) if entry.expires_at > Instant::now() => Some(entry.id.clone()),
+            Some(_) => {
+                guard.remove(&key);
+                None
+            }
+            None => None,
+        }
     }
 
     fn put(&self, parent_id: &str, name: &str, id: &str) {
@@ -37,7 +68,23 @@ impl DirCache {
             if guard.len() >= 20_000 {
                 guard.clear();
             }
-            guard.insert(Self::key(parent_id, name), id.to_string());
+            guard.insert(
+                Self::key(parent_id, name),
+                CachedDir {
+                    id: id.to_string(),
+                    expires_at: Instant::now() + self.ttl,
+                },
+            );
+        }
+    }
+
+    /// 目录被移动/删除后移除其缓存映射，防止后续任务拿到失效目录 id。
+    pub fn invalidate_id(&self, id: &str) {
+        if id.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.map.lock() {
+            guard.retain(|_, v| v.id != id);
         }
     }
 
@@ -182,6 +229,47 @@ pub async fn move_folder_merge(
     move_folder_merge_inner(g, folder_id, folder_name, target_parent_id).await
 }
 
+/// 沿单条父链向上清理空目录（用于单文件重匹配/重试收尾）：
+/// 从 `start_id` 开始，每层仅 list 一次，非空立即停止，受保护目录不删。
+/// 相比全盘 `cleanup_empty_dirs`，常规只需几次 API 调用。
+pub async fn cleanup_empty_ancestors_upward(
+    g: &GuangyaManager,
+    start_id: &str,
+    protected: &HashSet<String>,
+) -> usize {
+    let mut removed = 0usize;
+    let mut dir_id = start_id.to_string();
+    for _ in 0..64 {
+        if dir_id.is_empty() || protected.contains(&dir_id) {
+            break;
+        }
+        // 删除前先取父目录，否则删除后查不到父链
+        let parent = match g.parent_id_of(&dir_id).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("cleanup upward: parent of {dir_id} failed: {e}");
+                break;
+            }
+        };
+        let children = match g.list_all(&dir_id).await {
+            Ok(c) => c,
+            Err(_) => break,
+        };
+        if !children.is_empty() {
+            break;
+        }
+        if g.delete_files(&[dir_id.clone()]).await.is_err() {
+            break;
+        }
+        removed += 1;
+        match parent {
+            Some(p) if p != dir_id => dir_id = p,
+            _ => break,
+        }
+    }
+    removed
+}
+
 /// Recursively removes empty folders under `root_id` in a single bottom-up traversal.
 /// Ids in `protected` (root itself + the 5 flow dirs) are never removed.
 /// Folders are deleted through the cloud recycle bin (never permanently).
@@ -285,5 +373,24 @@ mod tests {
         assert_eq!(cache.get("p1", "MOVIES"), Some("d2".into()));
         cache.clear();
         assert_eq!(cache.get("p1", "Movies"), None);
+
+        // 失效指定目录 id
+        cache.put("p1", "Movies", "d1");
+        cache.put("p2", "Movies", "d2");
+        cache.invalidate_id("d1");
+        assert_eq!(cache.get("p1", "Movies"), None);
+        assert_eq!(cache.get("p2", "Movies"), Some("d2".into()));
+    }
+
+    #[tokio::test]
+    async fn dir_cache_entries_expire_after_ttl() {
+        let cache = DirCache::with_ttl(Duration::from_millis(30));
+        cache.put("p1", "Season 1", "s1");
+        assert_eq!(cache.get("p1", "season 1"), Some("s1".into()));
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(cache.get("p1", "Season 1"), None);
+        // 过期后重新 put 可恢复
+        cache.put("p1", "Season 1", "s2");
+        assert_eq!(cache.get("p1", "Season 1"), Some("s2".into()));
     }
 }

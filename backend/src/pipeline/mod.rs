@@ -31,8 +31,8 @@ pub struct ScanContext {
     pub min_score: f64,
     pub today: NaiveDate,
     pub region: String,
-    /// 扫描内目录查找缓存：避免每集重复列出分类目录 / 作品目录 / 季目录
-    pub dir_cache: mover::DirCache,
+    /// 目录查找缓存：扫描使用独立实例；重匹配任务复用 AppState 进程级共享实例
+    pub dir_cache: std::sync::Arc<mover::DirCache>,
     /// 本次扫描移出文件后可能变空的源目录 id（扫描结束按需清理）
     touched_dirs: std::sync::Mutex<HashSet<String>>,
 }
@@ -52,7 +52,7 @@ impl ScanContext {
             min_score,
             today: Utc::now().date_naive(),
             region,
-            dir_cache: mover::DirCache::new(),
+            dir_cache: std::sync::Arc::new(mover::DirCache::new()),
             touched_dirs: std::sync::Mutex::new(HashSet::new()),
         })
     }
@@ -498,6 +498,9 @@ async fn cleanup_touched_inbox_dirs(
             }
         }
     }
+    if removed > 0 {
+        state.dir_cache.clear();
+    }
     removed
 }
 
@@ -859,6 +862,18 @@ fn augment_queries_from_path(parsed: &mut ParsedMedia, rel_path: &str) {
     }
 }
 
+/// 文件名没有显式季标（Season 2 / S2 / 第2期 等）时，从父目录（含嵌套发布目录）继承季号。
+/// 例如 `... Dandadan S2 [Ma10p_1080p]/Dandadan [13].mkv` 或 `... Show Season 2/Show [01].mkv`。
+fn inherit_season_from_path(parsed: &mut ParsedMedia, dir_path: &str) {
+    if parsed.season_explicit {
+        return;
+    }
+    if let Some(season) = parser::season_from_path(dir_path) {
+        parsed.season = Some(season);
+        parsed.season_explicit = true;
+    }
+}
+
 pub async fn process_media_file(
     state: &AppState,
     ctx: &ScanContext,
@@ -925,6 +940,7 @@ async fn process_media_file_core(
     if row.forced {
         if let Some(s) = row.season_number {
             parsed.season = Some(s);
+            parsed.season_explicit = true;
         }
         if let Some(e) = row.episode_number {
             parsed.episode = Some(e);
@@ -942,6 +958,12 @@ async fn process_media_file_core(
         .filter(|p| !p.trim().is_empty())
         .unwrap_or(rel_dir);
     augment_queries_from_path(&mut parsed, path_hint);
+    let season_dir = path_hint
+        .rsplit_once(|c| c == '/' || c == '\\')
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or(rel_dir);
+    inherit_season_from_path(&mut parsed, season_dir);
     let parsed_val = serde_json::to_value(&parsed).unwrap_or(Value::Null);
     sqlx::query("UPDATE media_files SET parsed = $1, updated_at = now() WHERE id = $2")
         .bind(&parsed_val)
@@ -1319,24 +1341,40 @@ fn remap_missing_tv_target(
         .iter()
         .any(|i| i.kind == "episode" && i.season_number == Some(season));
     if season_exists {
-        let mut prior = 0i32;
-        for s in 1..season {
-            let max_ep = items
-                .iter()
-                .filter(|i| i.kind == "episode" && i.season_number == Some(s))
-                .filter_map(|i| i.episode_number)
-                .max()
-                .unwrap_or(0);
-            prior += max_ep;
+        // 各正季最大集号（用于累计集号偏移）
+        let mut season_max: std::collections::BTreeMap<i32, i32> = std::collections::BTreeMap::new();
+        for it in items.iter().filter(|i| i.kind == "episode") {
+            if let (Some(s), Some(e)) = (it.season_number, it.episode_number) {
+                if s > 0 {
+                    season_max.entry(s).and_modify(|m| *m = (*m).max(e)).or_insert(e);
+                }
+            }
         }
-        if prior > 0 {
-            let new_ep = ep - prior;
-            let new_end = ep_end - prior;
-            if new_ep >= 1
-                && tv_episode_exists(items, season, new_ep)
-                && tv_episode_exists(items, season, new_end.max(new_ep))
+        let prior: i32 = season_max.iter().filter(|(s, _)| **s < season).map(|(_, m)| *m).sum();
+        let mut local = ep - prior;
+        let mut local_end = ep_end - prior;
+        // 1) 显式季号 + 累计集号（如 S2 [13] → S2E01）
+        if local >= 1
+            && tv_episode_exists(items, season, local)
+            && tv_episode_exists(items, season, local_end.max(local))
+        {
+            return Some((season, local, local_end.max(local)));
+        }
+        // 2) 文件名未标季号（解析为 S1）但集号跨入后续分季（如 Boku no Kokoro [13] → S2E01）
+        let mut cur_season = season;
+        let mut guard = 0;
+        while guard < season_max.len() + 2 {
+            guard += 1;
+            let next = season_max.keys().copied().find(|s| *s > cur_season)?;
+            let cur_max = *season_max.get(&cur_season).unwrap_or(&0);
+            local -= cur_max;
+            local_end -= cur_max;
+            cur_season = next;
+            if local >= 1
+                && tv_episode_exists(items, cur_season, local)
+                && tv_episode_exists(items, cur_season, local_end.max(local))
             {
-                return Some((season, new_ep, new_end.max(new_ep)));
+                return Some((cur_season, local, local_end.max(local)));
             }
         }
         return None;
@@ -1550,7 +1588,7 @@ async fn place_and_finish(
             &state.guangya,
             &dst_dir.id,
             &category,
-            Some(&ctx.dir_cache),
+            Some(ctx.dir_cache.as_ref()),
         )
         .await
         .map_err(|e| AppError::upstream(format!("准备分类目录失败：{e}")))?;
@@ -1565,13 +1603,14 @@ async fn place_and_finish(
                     .map_err(|e| AppError::upstream(format!("移动作品目录失败：{e}")))?;
                 // 目录被移动后缓存失效（目标路径随后由 ensure_folder_path_cached 重新解析）
                 ctx.dir_cache.clear();
+                state.dir_cache.clear();
             }
         }
         let ensured = mover::ensure_folder_path_cached(
             &state.guangya,
             &container_id,
             &plan.segments,
-            Some(&ctx.dir_cache),
+            Some(ctx.dir_cache.as_ref()),
         )
         .await
         .map_err(|e| AppError::upstream(format!("准备目标目录失败：{e}")))?;
@@ -1782,7 +1821,7 @@ async fn place_and_finish(
                             &state.guangya,
                             &leaf_id,
                             &["Fonts".to_string()],
-                            Some(&ctx.dir_cache),
+                            Some(ctx.dir_cache.as_ref()),
                         )
                         .await
                         {
@@ -2064,7 +2103,9 @@ pub async fn rematch_media(
     episode: Option<i32>,
 ) -> AppResult<MediaFileRow> {
     let row = get_media(state, media_id).await?;
-    let ctx = ScanContext::load(state).await?;
+    let mut ctx = ScanContext::load(state).await?;
+    // 跨重匹配任务共享进程级目录缓存，避免每个任务重复 list 相同分类/作品/季目录
+    ctx.dir_cache = state.dir_cache.clone();
     for f in FlowDir::ALL {
         ctx.dirs.require_flow(f)?;
     }
@@ -2183,6 +2224,8 @@ pub async fn start_retry_all_failed(state: AppState) -> AppResult<crate::ops::Jo
 }
 
 async fn run_retry_all_failed(state: AppState, job_id: String, ids: Vec<i64>) {
+    // 与单条重匹配/重试共用全局串行闸门，整批执行期间不再并发其它重匹配任务
+    let _gate = state.rematch_gate.clone().acquire_owned().await.ok();
     let total = ids.len() as i64;
     let mut processed: i64 = 0;
     let mut succeeded: i64 = 0;
@@ -2408,7 +2451,19 @@ mod tests {
         items.extend((1..=12).map(|e| wi(3, e)));
         assert_eq!(remap_missing_tv_target(&items, 3, 48, 48), Some((3, 1, 1)));
         assert_eq!(remap_missing_tv_target(&items, 2, 25, 25), Some((2, 1, 1)));
-        assert_eq!(remap_missing_tv_target(&items, 1, 25, 25), None);
+        // 未标季号且集号跨过 S1 上限 → 视为累计集号落入 S2
+        assert_eq!(remap_missing_tv_target(&items, 1, 25, 25), Some((2, 1, 1)));
+        assert_eq!(remap_missing_tv_target(&items, 1, 60, 60), None);
+    }
+
+    #[test]
+    fn remap_default_season_overflow_into_split_season() {
+        // 文件 01-25 未标季号（解析为 S1），TMDB 分为 S1 12 集 + S2 13 集
+        let mut items: Vec<WorkItemRow> = (1..=12).map(|e| wi(1, e)).collect();
+        items.extend((1..=13).map(|e| wi(2, e)));
+        assert_eq!(remap_missing_tv_target(&items, 1, 13, 13), Some((2, 1, 1)));
+        assert_eq!(remap_missing_tv_target(&items, 1, 25, 25), Some((2, 13, 13)));
+        assert_eq!(remap_missing_tv_target(&items, 1, 26, 26), None);
     }
 
     #[test]
@@ -2418,6 +2473,39 @@ mod tests {
         // 热度接近时仍视为多候选歧义，不擅自选择
         let cs2 = vec![cand(1, 1.0, 5.0), cand(2, 1.0, 6.0)];
         assert!(matches!(decide(&cs2, 0.9), MatchDecision::Failed { .. }));
+    }
+
+    #[test]
+    fn inherit_season_from_parent_folder_variants() {
+        // Dandadan S2 文件夹内文件仅标 [13]，从目录继承 S2 后可累计集号重映射到 S2E01
+        let mut parsed = parser::parse_filename("[Nekomoe kissaten&VCB-Studio] Dandadan [13][Ma10p_1080p]");
+        assert_eq!(parsed.season, Some(1));
+        assert!(!parsed.season_explicit);
+        inherit_season_from_path(
+            &mut parsed,
+            "inbox/[Nekomoe kissaten&VCB-Studio] Dandadan S2 [Ma10p_1080p]",
+        );
+        assert_eq!(parsed.season, Some(2));
+        assert!(parsed.season_explicit);
+
+        // Season 2 目录 + 无季标文件名
+        let mut p2 = parser::parse_filename("Show [03][Ma10p_1080p]");
+        inherit_season_from_path(&mut p2, "inbox/Show Season 02 [Ma10p_1080p]");
+        assert_eq!(p2.season, Some(2));
+
+        // 文件名已有显式季标时不被父目录覆盖
+        let mut p3 = parser::parse_filename("Show S01E05 [1080p]");
+        inherit_season_from_path(&mut p3, "inbox/Show Season 2 [Ma10p_1080p]");
+        assert_eq!(p3.season, Some(1));
+        assert_eq!(p3.episode, Some(5));
+
+        // 继承 S2 后，累计集号 [13] 可重映射到分季后的 S2E01
+        let mut items: Vec<WorkItemRow> = (1..=12).map(|e| wi(1, e)).collect();
+        items.extend((1..=12).map(|e| wi(2, e)));
+        assert_eq!(
+            remap_missing_tv_target(&items, parsed.season.unwrap(), parsed.episode.unwrap(), parsed.episode.unwrap()),
+            Some((2, 1, 1))
+        );
     }
 
     #[test]

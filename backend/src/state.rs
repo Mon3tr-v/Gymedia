@@ -24,4 +24,8 @@ pub struct AppState {
     pub miaochuan: Arc<crate::miaochuan::MiaochuanRuntime>,
     /// 通用后台操作进度（确认入库/检查更新/删除/重试/重匹配等，前端右下角悬浮展示）
     pub ops: Arc<crate::ops::OperationManager>,
+    /// 跨重匹配任务共享的进程级目录缓存（带 TTL，写操作/清理后按需失效）
+    pub dir_cache: Arc<crate::pipeline::mover::DirCache>,
+    /// 重匹配/重试全局串行闸门（同一时刻只处理一个重匹配任务，其余排队）
+    pub rematch_gate: Arc<tokio::sync::Semaphore>,
 }

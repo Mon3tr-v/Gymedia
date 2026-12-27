@@ -160,6 +160,8 @@ pub async fn delete_work(state: &AppState, work_id: i64, delete_files: bool) -> 
             for id in &ids {
                 delete_cloud_one_tolerant(state, id).await?;
             }
+            // 云盘目录/文件已直接删除：清空进程级目录缓存，避免后续任务拿到失效目录 id
+            state.dir_cache.clear();
             cloud_targets = ids.len();
         }
     }
@@ -272,6 +274,35 @@ pub async fn delete_failed_media(state: &AppState, media_id: i64, delete_files: 
 }
 
 /// Removes empty cloud folders below root, never touching root itself or the 5 flow folders.
+/// 单文件重匹配/重试后的局部清理：只沿给定旧目录父链向上删空目录。
+pub async fn cleanup_old_parent_upward(state: &AppState, start_id: &str) -> usize {
+    if start_id.trim().is_empty() {
+        return 0;
+    }
+    let dirs = match settings::load_directories(&state.pool).await {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+    let Some(root) = dirs.root.as_ref() else { return 0 };
+    if root.id.is_empty() {
+        return 0;
+    }
+    let mut protected: HashSet<String> = HashSet::new();
+    protected.insert(root.id.clone());
+    for flow in FlowDir::ALL {
+        if let Some(d) = dirs.get(flow) {
+            if !d.id.is_empty() {
+                protected.insert(d.id.clone());
+            }
+        }
+    }
+    let removed = mover::cleanup_empty_ancestors_upward(&state.guangya, start_id, &protected).await;
+    if removed > 0 {
+        state.dir_cache.clear();
+    }
+    removed
+}
+
 pub async fn cleanup_flow_dirs(state: &AppState) -> AppResult<usize> {
     let dirs = settings::load_directories(&state.pool).await?;
     let Some(root) = dirs.root.as_ref() else {
@@ -290,7 +321,12 @@ pub async fn cleanup_flow_dirs(state: &AppState) -> AppResult<usize> {
         }
     }
     match mover::cleanup_empty_dirs(&state.guangya, &root.id, &protected).await {
-        Ok(n) => Ok(n),
+        Ok(n) => {
+            if n > 0 {
+                state.dir_cache.clear();
+            }
+            Ok(n)
+        }
         Err(e) => {
             tracing::warn!("cleanup empty dirs failed: {e}");
             Ok(0)
@@ -385,9 +421,11 @@ pub async fn sync_work_location(state: &AppState, work_id: i64) -> AppResult<Wor
         .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
 
     let new_folder_id = if let Some(fid) = work.folder_id.as_ref().filter(|f| !f.is_empty()) {
-        mover::move_folder_merge(&state.guangya, fid, &work.folder_name, &dst_container)
+        let nid = mover::move_folder_merge(&state.guangya, fid, &work.folder_name, &dst_container)
             .await
-            .map_err(|e| AppError::upstream(format!("移动作品目录失败: {e}")))?
+            .map_err(|e| AppError::upstream(format!("移动作品目录失败: {e}")))?;
+        state.dir_cache.clear();
+        nid
     } else {
         mover::ensure_work_folder(&state.guangya, &dst_dir.id, &work.category, &work.folder_name)
             .await
@@ -446,6 +484,7 @@ pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<WorkRow> 
     let new_id = mover::move_folder_merge(&state.guangya, folder_id, &work.folder_name, &lib_container)
         .await
         .map_err(|e| AppError::upstream(format!("移入媒体库失败: {e}")))?;
+    state.dir_cache.clear();
     let updated: WorkRow = sqlx::query_as(
         "UPDATE works SET status = 'library', folder_id = $1, updated_at = now() WHERE id = $2 RETURNING *",
     )

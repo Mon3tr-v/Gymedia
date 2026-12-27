@@ -228,7 +228,10 @@ pub async fn rematch(
         let season = req.season;
         let episode = req.episode;
         let file_name = row.name.clone();
+        let old_parent = row.parent_id.clone();
         tokio::spawn(async move {
+            ops::update_job(&st, &jid, |j| j.current = format!("排队中：{file_name}")).await;
+            let _gate = st.rematch_gate.clone().acquire_owned().await.ok();
             ops::update_job(&st, &jid, |j| j.current = format!("正在重新匹配：{file_name}")).await;
             let res = pipeline::rematch_media(
                 &st,
@@ -240,7 +243,7 @@ pub async fn rematch(
                 episode,
             )
             .await;
-            finish_media_job(&st, &jid, id, "重新匹配", res).await;
+            finish_media_job(&st, &jid, id, "重新匹配", old_parent, res).await;
         });
     }
     Ok(Json(json!({ "job": job })))
@@ -261,10 +264,13 @@ pub async fn retry(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
         let st = state.clone();
         let jid = job.id.clone();
         let file_name = row.name.clone();
+        let old_parent = row.parent_id.clone();
         tokio::spawn(async move {
+            ops::update_job(&st, &jid, |j| j.current = format!("排队中：{file_name}")).await;
+            let _gate = st.rematch_gate.clone().acquire_owned().await.ok();
             ops::update_job(&st, &jid, |j| j.current = format!("正在重试：{file_name}")).await;
             let res = pipeline::rematch_media(&st, id, false, None, None, None, None).await;
-            finish_media_job(&st, &jid, id, "重试", res).await;
+            finish_media_job(&st, &jid, id, "重试", old_parent, res).await;
         });
     }
     Ok(Json(json!({ "job": job })))
@@ -276,12 +282,14 @@ async fn finish_media_job(
     job_id: &str,
     media_id: i64,
     verb: &str,
+    old_parent_id: String,
     result: AppResult<MediaFileRow>,
 ) {
     match result {
         Ok(row) => {
             ops::update_job(state, job_id, |j| j.current = "清理空目录…".into()).await;
-            let _ = pipeline::works::cleanup_flow_dirs(state).await;
+            // 只沿旧父目录向上清理空目录（等价于扫描的按需清理），不再全盘 DFS
+            let _ = pipeline::works::cleanup_old_parent_upward(state, &old_parent_id).await;
             let success = !matches!(row.status.as_str(), "failed" | "pending" | "probing");
             let result_meta = json!({
                 "mediaId": media_id,

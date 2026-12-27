@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -137,6 +137,70 @@ fn is_retryable_upstream(err: &AppError) -> bool {
         || lower.contains("gateway timeout")
 }
 
+/// 全局限速 + 限流联合冷却：所有 GuangyaManager 请求共用，按最小启动间隔排队，
+/// 命中 127/429 时额外全局暂停一段时间，避免多任务并发同时撞上限流阈值。
+struct ApiRateLimiter {
+    min_interval: Duration,
+    next_at: Mutex<Instant>,
+}
+
+impl ApiRateLimiter {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            next_at: Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn acquire(&self) {
+        if self.min_interval.is_zero() {
+            return;
+        }
+        let wait = {
+            let mut next = self.next_at.lock().await;
+            let now = Instant::now();
+            let slot = if *next > now { *next } else { now };
+            *next = slot + self.min_interval;
+            slot.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// 收到限流响应时，把下一次允许请求的时间整体推后（并发任务同样受影响）。
+    async fn penalize(&self, cooldown: Duration) {
+        let mut next = self.next_at.lock().await;
+        let until = Instant::now() + cooldown;
+        if *next < until {
+            *next = until;
+        }
+    }
+}
+
+fn env_min_interval_ms() -> u64 {
+    std::env::var("GUANGYA_MIN_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.min(5_000))
+        .unwrap_or(60)
+}
+
+fn is_rate_limit_response(status: reqwest::StatusCode, val: &Value) -> bool {
+    if status.as_u16() == 429 {
+        return true;
+    }
+    let code = vnum(&val["code"]);
+    if code == 127 || code == 429 {
+        return true;
+    }
+    let msg = api_message(val).to_lowercase();
+    msg.contains("频繁")
+        || msg.contains("稍后重试")
+        || msg.contains("too many requests")
+        || msg.contains("rate limit")
+}
+
 fn api_is_auth_invalid(v: &Value) -> bool {
     let code = vnum(&v["code"]);
     if code == 401 || code == 403 {
@@ -144,6 +208,39 @@ fn api_is_auth_invalid(v: &Value) -> bool {
     }
     let msg = format!("{} {} {}", vstr(&v["msg"]), vstr(&v["error"]), vstr(&v["message"])).to_lowercase();
     msg.contains("unauthenticated") || msg.contains("无效token") || msg.contains("authorize failed")
+}
+
+/// 通用瞬态错误重试器（供 GuangyaManager 各 API 及单元测试使用）。
+async fn retry_transient<T, F, Fut>(
+    label: &str,
+    max_attempts: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+    mut op: F,
+) -> AppResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
+    let attempts = max_attempts.max(1);
+    let mut delay = base_delay.min(max_delay);
+    for attempt in 1..attempts {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(e) if is_retryable_upstream(&e) => {
+                let jitter = Duration::from_millis(rand::random::<u64>() % 120);
+                let sleep_for = delay + jitter;
+                tracing::warn!(
+                    "光鸭接口 {label} 第 {attempt} 次失败，{}ms 后重试：{e}",
+                    sleep_for.as_millis()
+                );
+                tokio::time::sleep(sleep_for).await;
+                delay = (delay * 2).min(max_delay);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    op().await
 }
 
 pub struct GuangyaManager {
@@ -154,6 +251,7 @@ pub struct GuangyaManager {
     pub device_id: String,
     session: RwLock<GuangyaSession>,
     refresh_lock: Mutex<()>,
+    limiter: ApiRateLimiter,
 }
 
 impl GuangyaManager {
@@ -178,6 +276,7 @@ impl GuangyaManager {
             device_id,
             session: RwLock::new(session),
             refresh_lock: Mutex::new(()),
+            limiter: ApiRateLimiter::new(Duration::from_millis(env_min_interval_ms())),
         }))
     }
 
@@ -581,6 +680,7 @@ impl GuangyaManager {
                 ("authorization", format!("Bearer {}", session.access_token)),
                 ("traceparent", traceparent()),
             ]);
+            self.limiter.acquire().await;
             let resp = self
                 .http
                 .post(format!("{API_BASE}{path}"))
@@ -592,6 +692,9 @@ impl GuangyaManager {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if is_rate_limit_response(status, &val) {
+                self.limiter.penalize(Duration::from_millis(1000)).await;
+            }
             if (status.as_u16() == 401 || status.as_u16() == 403 || api_is_auth_invalid(&val))
                 && !refreshed
                 && !session.refresh_token.is_empty()
@@ -634,56 +737,71 @@ impl GuangyaManager {
         Ok(val["data"].clone())
     }
 
-    /// 对可重试的上游错误（限流 / 网络抖动 / 临时 5xx）做指数退避重试。
+    /// 对可重试的上游错误（限流 / 网络抖动 / 临时 5xx）做指数退避重试（带抖动）。
     async fn retry_upstream<T, F, Fut>(
         &self,
         label: &str,
         max_attempts: usize,
-        mut op: F,
+        op: F,
     ) -> AppResult<T>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = AppResult<T>>,
     {
-        let mut delay = Duration::from_millis(400);
-        for attempt in 1..max_attempts {
-            match op().await {
-                Ok(v) => return Ok(v),
-                Err(e) if is_retryable_upstream(&e) => {
-                    tracing::warn!(
-                        "光鸭接口 {label} 第 {attempt} 次失败，{}ms 后重试：{e}",
-                        delay.as_millis()
-                    );
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(4));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        op().await
+        retry_transient(
+            label,
+            max_attempts,
+            Duration::from_millis(400),
+            Duration::from_secs(4),
+            op,
+        )
+        .await
     }
 
     // ---------- File system ----------
 
+    /// 读取文件/目录的父目录 ID（用于局部向上清理空目录，避免全盘 DFS）。
+    pub async fn parent_id_of(&self, file_id: &str) -> AppResult<Option<String>> {
+        let fid = file_id.to_string();
+        self.retry_upstream("get_file_detail", 3, || {
+            let fid = fid.clone();
+            async move {
+                let data = self
+                    .api_data("/userres/v1/file/get_file_detail", json!({ "fileId": fid }))
+                    .await?;
+                let pid = vstr(&data["fileInfo"]["parentId"]);
+                Ok((!pid.is_empty()).then_some(pid))
+            }
+        })
+        .await
+    }
+
     pub async fn list_page(&self, parent_id: &str, page: i64, page_size: i64) -> AppResult<(Vec<CloudFile>, i64)> {
-        let data = self
-            .api_data(
-                "/userres/v1/file/get_file_list",
-                json!({
-                    "parentId": parent_id,
-                    "page": page,
-                    "pageSize": page_size,
-                    "orderBy": 3,
-                    "sortType": 1,
-                }),
-            )
-            .await?;
-        let total = vnum(&data["total"]);
-        let list = data["list"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(parse_cloud_file).collect())
-            .unwrap_or_default();
-        Ok((list, total))
+        let pid = parent_id.to_string();
+        self.retry_upstream("get_file_list", 5, || {
+            let pid = pid.clone();
+            async move {
+                let data = self
+                    .api_data(
+                        "/userres/v1/file/get_file_list",
+                        json!({
+                            "parentId": pid,
+                            "page": page,
+                            "pageSize": page_size,
+                            "orderBy": 3,
+                            "sortType": 1,
+                        }),
+                    )
+                    .await?;
+                let total = vnum(&data["total"]);
+                let list = data["list"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(parse_cloud_file).collect())
+                    .unwrap_or_default();
+                Ok((list, total))
+            }
+        })
+        .await
     }
 
     pub async fn list_all(&self, parent_id: &str) -> AppResult<Vec<CloudFile>> {
@@ -782,9 +900,19 @@ impl GuangyaManager {
 
     pub async fn wait_task(&self, task_id: &str) -> AppResult<()> {
         let mut delay = Duration::from_millis(100);
+        let tid = task_id.to_string();
         for _ in 0..60 {
             let data = self
-                .api_data("/nd.bizuserres.s/v1/get_task_status", json!({ "taskId": task_id }))
+                .retry_upstream("get_task_status", 4, || {
+                    let tid = tid.clone();
+                    async move {
+                        self.api_data(
+                            "/nd.bizuserres.s/v1/get_task_status",
+                            json!({ "taskId": tid }),
+                        )
+                        .await
+                    }
+                })
                 .await?;
             let status = vnum(&data["status"]);
             match status {
@@ -805,11 +933,18 @@ impl GuangyaManager {
     }
 
     pub async fn download_url(&self, file_id: &str) -> AppResult<String> {
+        let fid = file_id.to_string();
         let data = self
-            .api_data(
-                "/nd.bizuserres.s/v1/get_res_download_url",
-                json!({ "fileId": file_id }),
-            )
+            .retry_upstream("get_res_download_url", 3, || {
+                let fid = fid.clone();
+                async move {
+                    self.api_data(
+                        "/nd.bizuserres.s/v1/get_res_download_url",
+                        json!({ "fileId": fid }),
+                    )
+                    .await
+                }
+            })
             .await?;
         let url = {
             let signed = vstr(&data["signedURL"]);
@@ -887,5 +1022,96 @@ mod tests {
             "光鸭接口 /x 失败: HTTP 400".into()
         )));
         assert!(!is_retryable_upstream(&AppError::BadRequest("bad".into())));
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_spaces_requests_and_penalize_delays_next() {
+        let limiter = ApiRateLimiter::new(Duration::from_millis(30));
+        let t0 = Instant::now();
+        limiter.acquire().await;
+        limiter.acquire().await;
+        assert!(
+            t0.elapsed() >= Duration::from_millis(20),
+            "two acquires should be spaced, elapsed={:?}",
+            t0.elapsed()
+        );
+        limiter.penalize(Duration::from_millis(60)).await;
+        let t1 = Instant::now();
+        limiter.acquire().await;
+        assert!(
+            t1.elapsed() >= Duration::from_millis(40),
+            "penalized limiter should cool down, elapsed={:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_transient_retries_rate_limit_then_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let res = retry_transient(
+            "test",
+            4,
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            || async {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    Err(AppError::Upstream(
+                        "光鸭接口 /x 失败: 操作过于频繁，请稍后重试 (code 127)".into(),
+                    ))
+                } else {
+                    Ok(42)
+                }
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_transient_stops_on_non_retryable_and_exhaustion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let res: AppResult<()> = retry_transient(
+            "test",
+            4,
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(AppError::Upstream(
+                    "光鸭接口 /x 失败: 文件不存在 (code 143)".into(),
+                ))
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let calls2 = AtomicUsize::new(0);
+        let res2: AppResult<()> = retry_transient(
+            "test",
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            || async {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Err(AppError::Upstream(
+                    "光鸭接口 /x 失败: HTTP 429 Too Many Requests".into(),
+                ))
+            },
+        )
+        .await;
+        assert!(res2.is_err());
+        assert_eq!(calls2.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn env_rate_interval_default_and_clamp() {
+        // 仅验证默认/解析函数不会 panic；环境变量由部署配置控制
+        let ms = env_min_interval_ms();
+        assert!(ms <= 5000);
     }
 }

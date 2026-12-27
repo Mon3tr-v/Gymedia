@@ -77,6 +77,8 @@ async fn main() {
         strm_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         miaochuan: Arc::new(miaochuan::MiaochuanRuntime::default()),
         ops: Arc::new(ops::OperationManager::new()),
+        dir_cache: Arc::new(pipeline::mover::DirCache::new()),
+        rematch_gate: Arc::new(tokio::sync::Semaphore::new(1)),
     };
 
     // Built-in Emby reverse proxy (302 direct playback) on its own port.
