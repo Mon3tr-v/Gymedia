@@ -9,6 +9,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | `{status, db, redis, time}` |
+| GET | `/api/version` | 版本/构建信息 `{name, version, gitSha, gitShaShort, buildTime, startedAt, uptimeSeconds, arch, os}`；`gitSha`/`buildTime` 由镜像构建参数注入，本地开发为 `unknown`；前端侧边栏版本徽标与弹窗使用它确认镜像是否已更新 |
 | GET | `/api/auth/status` | `{needsSetup, authenticated}`（根据请求头 token 判断） |
 | POST | `/api/auth/setup` | body `{username, password}`；仅当无管理员时可用；返回 `{token, user}` |
 | POST | `/api/auth/login` | body `{username, password}`；返回 `{token, user}` |

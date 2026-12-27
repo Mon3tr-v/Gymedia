@@ -21,6 +21,7 @@ import { useAppEvents } from "@/lib/sse";
 import { useAuth } from "@/lib/auth";
 import { JobsProvider } from "@/lib/jobs";
 import { JobsDock } from "@/components/JobsDock";
+import { VersionBadge } from "@/components/VersionBadge";
 import { cn } from "@/lib/utils";
 
 const NAV = [
@@ -158,7 +159,9 @@ export function AppShell() {
         })}
       </nav>
 
-      <div className="glass-soft mt-4 flex items-center gap-3 p-3">
+      <VersionBadge />
+
+      <div className="glass-soft flex items-center gap-3 p-3">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-400 to-indigo-500 text-sm font-semibold text-white">
           {(user?.username || "A").slice(0, 1).toUpperCase()}
         </div>

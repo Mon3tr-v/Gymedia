@@ -12,11 +12,15 @@ RUN npm run build
 # ---------- Backend build ----------
 FROM rust:1-bookworm AS backend
 WORKDIR /app
-COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/Cargo.toml backend/Cargo.lock backend/build.rs ./
 # Pre-build dependencies with a stub main to leverage Docker layer caching.
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 COPY backend/src ./src
 COPY backend/migrations ./migrations
+# 版本信息构建参数：仅在应用层编译前注入，不破坏上面的依赖缓存层
+ARG GIT_SHA=unknown
+ARG BUILD_TIME=unknown
+ENV GYMEDIA_GIT_SHA=${GIT_SHA} GYMEDIA_BUILD_TIME=${BUILD_TIME}
 RUN touch src/main.rs && cargo build --release
 
 # ---------- ffprobe (minimal shared-library closure) ----------

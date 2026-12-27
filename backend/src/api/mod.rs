@@ -21,6 +21,7 @@ use crate::state::AppState;
 pub fn router(state: AppState) -> Router {
     let public = Router::new()
         .route("/api/health", get(health))
+        .route("/api/version", get(version_info))
         .route("/api/auth/status", get(auth::status))
         .route("/api/auth/setup", post(auth::setup))
         .route("/api/auth/login", post(auth::login))
@@ -120,4 +121,9 @@ async fn health(State(state): State<AppState>) -> AppResult<Json<Value>> {
         "redis": redis_ok,
         "time": chrono::Utc::now().to_rfc3339(),
     })))
+}
+
+/// 公开版本信息：前端用于确认当前运行镜像的 Git 提交与构建时间。
+async fn version_info() -> Json<Value> {
+    Json(crate::version::info())
 }

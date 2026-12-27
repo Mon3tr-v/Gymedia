@@ -17,6 +17,7 @@ mod settings;
 mod state;
 mod strm;
 mod tmdb;
+mod version;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use tower_http::trace::TraceLayer;
 
 #[tokio::main]
 async fn main() {
+    version::mark_started();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

@@ -92,5 +92,6 @@ cd frontend && npm run build        # tsc -b && vite build
 - **备份**：备份 `pgdata` 卷（或 `pg_dump`）与 `.env` 中的 `APP_SECRET`（两者缺一不可恢复加密配置）。
 - **升级**：`docker compose up -d --build`；数据库迁移由后端启动时自动执行。
 - **健康检查**：`GET /api/health` 返回 `{status:"ok", db:true, redis:true}`。
+- **版本确认**：`GET /api/version` 返回当前镜像内嵌的 `gitSha`/`buildTime`（Docker 构建参数 `GIT_SHA`/`BUILD_TIME`，GitHub Actions 自动注入 `github.sha` 与 UTC 构建时间）以及启动时间、运行平台；前端侧边栏底部「版本 v0.1.0 · 提交缩写」徽标点击可查看完整信息。若接口返回 404 或徽标显示「旧镜像（无版本接口）」，说明容器仍在运行未包含版本接口的旧镜像，需重新 `docker load` 并重建容器。
 - **打不开页面时**：compose 已将前端端口显式绑定到 IPv4（`0.0.0.0:${APP_PORT}:80`），在部分 Windows/Docker Desktop 环境下可避免 `localhost` 解析到 `::1` 卡住；若仍无法访问，请直接用 `http://127.0.0.1:<APP_PORT>`，并检查 `docker compose ps` 与 `docker compose logs frontend backend`。
-- **镜像构建耗时**：首次构建 Rust release 依赖约需数分钟到十几分钟（取决于机器），后续改业务代码只重编应用层；前端镜像构建很快。构建/拉取基础镜像若受网络限制，可配置 Docker 镜像加速器或 `APT_MIRROR` 构建参数。
+- **镜像构建耗时**：首次构建 Rust release 依赖约需数分钟到十几分钟（取决于机器），后续改业务代码只重编应用层；前端镜像构建很快。构建/拉取基础镜像若受网络限制，可配置 Docker 镜像加速器或 `APT_MIRROR` 构建参数。手动 `docker build` 时可用 `--build-arg GIT_SHA=$(git rev-parse HEAD) --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)` 注入版本信息。
