@@ -9,13 +9,13 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
 const DEFAULT_NAMING: NamingSettings = {
-  movieFolder: "{title} ({year}) [{tmdbid}]",
-  movieFile: "{title} ({year}) [{tmdbid}] - {resolution} {video_codec} {audio_codec} {hdr}",
-  collectionFolder: "{collection} [{collection_tmdbid}]",
-  collectionMovieFolder: "{title} ({year}) [{tmdbid}]",
-  tvFolder: "{title} ({year}) [{tmdbid}]",
+  movieFolder: "{title} ({year}) [tmdb-{tmdbid}]",
+  movieFile: "{title} ({year}) - {resolution} {video_codec} {audio_codec} {hdr}",
+  collectionFolder: "{collection} [tmdb-{collection_tmdbid}]",
+  collectionMovieFolder: "{title} ({year}) [tmdb-{tmdbid}]",
+  tvFolder: "{title} ({year}) [tmdb-{tmdbid}]",
   seasonFolder: "Season {season:02}",
-  episodeFile: "{title} - S{season:02}E{episode:02} - {episode_title} [{resolution} {video_codec} {audio_codec} {hdr}]",
+  episodeFile: "{title} - S{season:02}E{episode:02} - {episode_title} - {resolution} {video_codec} {audio_codec} {hdr}",
 };
 
 type NamingKey = keyof NamingSettings;

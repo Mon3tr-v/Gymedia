@@ -242,8 +242,8 @@ fn sample_ctx() -> NameContext {
         air_date: Some("2008-05-02".into()),
         probe: Some(MediaProbe {
             resolution: Some("1080p".into()),
-            video_codec: Some("h264".into()),
-            audio_codec: Some("aac".into()),
+            video_codec: Some("AVC".into()),
+            audio_codec: Some("AAC".into()),
             audio_channels: Some("5.1".into()),
             hdr: Some("HDR10".into()),
             bitrate_kbps: Some(8452),

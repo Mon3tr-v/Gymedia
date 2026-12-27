@@ -179,25 +179,25 @@ impl Default for ScanSettings {
 // ---------- Naming ----------
 
 pub fn default_movie_folder() -> String {
-    "{title} ({year}) [{tmdbid}]".into()
+    "{title} ({year}) [tmdb-{tmdbid}]".into()
 }
 pub fn default_movie_file() -> String {
-    "{title} ({year}) [{tmdbid}] - {resolution} {video_codec} {audio_codec} {hdr}".into()
+    "{title} ({year}) - {resolution} {video_codec} {audio_codec} {hdr}".into()
 }
 pub fn default_collection_folder() -> String {
-    "{collection} [{collection_tmdbid}]".into()
+    "{collection} [tmdb-{collection_tmdbid}]".into()
 }
 pub fn default_collection_movie_folder() -> String {
-    "{title} ({year}) [{tmdbid}]".into()
+    "{title} ({year}) [tmdb-{tmdbid}]".into()
 }
 pub fn default_tv_folder() -> String {
-    "{title} ({year}) [{tmdbid}]".into()
+    "{title} ({year}) [tmdb-{tmdbid}]".into()
 }
 pub fn default_season_folder() -> String {
     "Season {season:02}".into()
 }
 pub fn default_episode_file() -> String {
-    "{title} - S{season:02}E{episode:02} - {episode_title} [{resolution} {video_codec} {audio_codec} {hdr}]".into()
+    "{title} - S{season:02}E{episode:02} - {episode_title} - {resolution} {video_codec} {audio_codec} {hdr}".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,6 +550,18 @@ pub async fn save_session(pool: &PgPool, key: &[u8; 32], session: &GuangyaSessio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_naming_templates_match_conventions() {
+        let n = NamingSettings::default();
+        assert_eq!(n.movie_folder, "{title} ({year}) [tmdb-{tmdbid}]");
+        assert_eq!(n.movie_file, "{title} ({year}) - {resolution} {video_codec} {audio_codec} {hdr}");
+        assert_eq!(n.collection_folder, "{collection} [tmdb-{collection_tmdbid}]");
+        assert_eq!(n.collection_movie_folder, "{title} ({year}) [tmdb-{tmdbid}]");
+        assert_eq!(n.tv_folder, "{title} ({year}) [tmdb-{tmdbid}]");
+        assert_eq!(n.season_folder, "Season {season:02}");
+        assert_eq!(n.episode_file, "{title} - S{season:02}E{episode:02} - {episode_title} - {resolution} {video_codec} {audio_codec} {hdr}");
+    }
 
     #[test]
     fn normalize_local_font_dir_allows_abs_and_empty() {

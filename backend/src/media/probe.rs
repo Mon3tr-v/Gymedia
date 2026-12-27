@@ -25,35 +25,41 @@ pub struct MediaProbe {
     pub subtitle_streams: usize,
 }
 
-fn map_video_codec(codec: &str) -> String {
-    match codec.to_lowercase().as_str() {
-        "avc1" | "avc3" | "h264" => "h264".into(),
-        "h265" | "hevc" | "hev1" | "hvc1" => "hevc".into(),
-        "av1" | "av01" => "av1".into(),
-        "vp9" | "vp09" => "vp9".into(),
-        "vp8" => "vp8".into(),
-        "mpeg2video" | "mpeg2" => "mpeg2".into(),
-        "mpeg4" => "mpeg4".into(),
-        "vc1" | "wvc1" => "vc1".into(),
-        "msmpeg4v3" | "divx" => "divx".into(),
-        "theora" => "theora".into(),
+/// 视频编码的行业标准写法（AVC / HEVC / AV1 …），同时兼容 ffprobe `codec_name` 与旧版已存标签。
+pub fn normalize_video_codec(codec: &str) -> String {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "avc1" | "avc3" | "avc" | "h264" | "h.264" => "AVC".into(),
+        "h265" | "h.265" | "hevc" | "hev1" | "hvc1" => "HEVC".into(),
+        "av1" | "av01" => "AV1".into(),
+        "vp9" | "vp09" => "VP9".into(),
+        "vp8" => "VP8".into(),
+        "mpeg2video" | "mpeg2" | "mpeg-2" => "MPEG-2".into(),
+        "mpeg4" | "mpeg-4" => "MPEG-4".into(),
+        "vc1" | "wvc1" | "vc-1" => "VC-1".into(),
+        "msmpeg4v3" | "divx" => "DivX".into(),
+        "xvid" => "XviD".into(),
+        "theora" => "Theora".into(),
+        "prores" => "ProRes".into(),
+        "dnxhd" => "DNxHD".into(),
         other => other.to_string(),
     }
 }
 
-fn map_audio_codec(codec: &str) -> String {
-    match codec.to_lowercase().as_str() {
-        "aac" | "libfdk_aac" => "aac".into(),
-        "ac3" => "ac3".into(),
-        "eac3" => "eac3".into(),
-        "dca" | "dts" => "dts".into(),
-        "truehd" => "truehd".into(),
-        "flac" => "flac".into(),
-        "opus" => "opus".into(),
-        "vorbis" => "vorbis".into(),
-        "mp3" | "mp3float" => "mp3".into(),
-        "alac" => "alac".into(),
-        "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "pcm_bluray" | "pcm_dvd" => "pcm".into(),
+/// 音频编码的行业标准写法（AAC / AC-3 / E-AC-3 / DTS / TrueHD / FLAC / Opus …）。
+pub fn normalize_audio_codec(codec: &str) -> String {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "aac" | "libfdk_aac" => "AAC".into(),
+        "ac3" | "ac-3" => "AC-3".into(),
+        "eac3" | "e-ac-3" => "E-AC-3".into(),
+        "dca" | "dts" => "DTS".into(),
+        "truehd" | "true-hd" => "TrueHD".into(),
+        "flac" => "FLAC".into(),
+        "opus" => "Opus".into(),
+        "vorbis" => "Vorbis".into(),
+        "mp3" | "mp3float" => "MP3".into(),
+        "alac" => "ALAC".into(),
+        "pcm" => "PCM".into(),
+        s if s.starts_with("pcm_") => "PCM".into(),
         other => other.to_string(),
     }
 }
@@ -183,7 +189,7 @@ pub fn probe_from_json(v: &Value) -> MediaProbe {
         }
         if let Some(codec) = st.get("codec_name").and_then(|x| x.as_str()) {
             if !codec.is_empty() {
-                out.video_codec = Some(map_video_codec(codec));
+                out.video_codec = Some(normalize_video_codec(codec));
             }
         }
         out.hdr = detect_hdr(st);
@@ -210,7 +216,7 @@ pub fn probe_from_json(v: &Value) -> MediaProbe {
     if let Some(st) = audio {
         if let Some(codec) = st.get("codec_name").and_then(|x| x.as_str()) {
             if !codec.is_empty() {
-                out.audio_codec = Some(map_audio_codec(codec));
+                out.audio_codec = Some(normalize_audio_codec(codec));
             }
         }
         let channels = st.get("channels").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -297,12 +303,35 @@ mod tests {
         });
         let p = probe_from_json(&v);
         assert_eq!(p.resolution.as_deref(), Some("2160p"));
-        assert_eq!(p.video_codec.as_deref(), Some("hevc"));
-        assert_eq!(p.audio_codec.as_deref(), Some("eac3"));
+        assert_eq!(p.video_codec.as_deref(), Some("HEVC"));
+        assert_eq!(p.audio_codec.as_deref(), Some("E-AC-3"));
         assert_eq!(p.audio_channels.as_deref(), Some("5.1"));
         assert_eq!(p.hdr.as_deref(), Some("HDR10"));
         assert_eq!(p.fps, Some(23.98));
         assert_eq!(p.bitrate_kbps, Some(8452));
         assert_eq!(p.subtitle_streams, 1);
+    }
+
+    #[test]
+    fn codec_labels_follow_industry_notation() {
+        assert_eq!(normalize_video_codec("avc1"), "AVC");
+        assert_eq!(normalize_video_codec("h264"), "AVC");
+        assert_eq!(normalize_video_codec("H.264"), "AVC");
+        assert_eq!(normalize_video_codec("hvc1"), "HEVC");
+        assert_eq!(normalize_video_codec("av01"), "AV1");
+        assert_eq!(normalize_video_codec("mpeg2video"), "MPEG-2");
+        assert_eq!(normalize_video_codec("wvc1"), "VC-1");
+        assert_eq!(normalize_video_codec("msmpeg4v3"), "DivX");
+        assert_eq!(normalize_audio_codec("aac"), "AAC");
+        assert_eq!(normalize_audio_codec("ac3"), "AC-3");
+        assert_eq!(normalize_audio_codec("eac3"), "E-AC-3");
+        assert_eq!(normalize_audio_codec("dca"), "DTS");
+        assert_eq!(normalize_audio_codec("truehd"), "TrueHD");
+        assert_eq!(normalize_audio_codec("flac"), "FLAC");
+        assert_eq!(normalize_audio_codec("opus"), "Opus");
+        assert_eq!(normalize_audio_codec("pcm_s24le"), "PCM");
+        // 旧版存库的小写标签也能规范回标准写法
+        assert_eq!(normalize_video_codec("hevc"), "HEVC");
+        assert_eq!(normalize_audio_codec("eac3"), "E-AC-3");
     }
 }

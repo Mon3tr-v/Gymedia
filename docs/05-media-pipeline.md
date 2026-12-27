@@ -89,19 +89,19 @@ inbox（递归扫描，跳过 skip_dirs）
 staging|incomplete|library/
 ├─ TV Shows/                                                 # 类型顶层目录（英文）：works.kind = tv
 │  └─ 日韩剧集/                                               # 分类目录（空分类时省略此级）
-│     └─ 绝命毒师 (2008) [1396]/                              # 剧集目录
+│     └─ 绝命毒师 (2008) [tmdb-1396]/                              # 剧集目录
 │        ├─ Season 00/
 │        └─ Season 01/
-│           └─ 绝命毒师 - S01E01 - 试播集 [1080p h264 aac].mkv
+│           └─ 绝命毒师 - S01E01 - 试播集 - 1080p AVC AAC.mkv
 ├─ Movies/                                                   # 类型顶层目录：works.kind = movie
 │  └─ 华语电影/
-│     └─ 钢铁侠 (2008) [1726]/                                # 电影目录
-│        └─ 钢铁侠 (2008) [1726] - 1080p h264 aac HDR10.mkv
+│     └─ 钢铁侠 (2008) [tmdb-1726]/                                # 电影目录
+│        └─ 钢铁侠 (2008) - 1080p AVC AAC HDR10.mkv
 └─ Collections/                                              # 类型顶层目录：works.kind = collection
    └─ 华语电影/
-      └─ 漫威电影合集 [86311]/                                 # 系列（合集）目录
-         └─ 钢铁侠 (2008) [1726]/                             # 合集内各部电影目录
-            └─ 钢铁侠 (2008) [1726] - 1080p h264 aac.mkv
+      └─ 漫威电影合集 [tmdb-86311]/                                 # 系列（合集）目录
+         └─ 钢铁侠 (2008) [tmdb-1726]/                             # 合集内各部电影目录
+            └─ 钢铁侠 (2008) - 1080p AVC AAC.mkv
 ```
 
 类型顶层目录按 `works.kind` 固定映射：`tv → TV Shows`、`movie → Movies`、`collection → Collections`；该层位于流转目录与分类目录之间（`staging/incomplete/library` 三个作品流转目录一致），`media_files.target_dir` 也记录包含类型顶层目录的相对路径。

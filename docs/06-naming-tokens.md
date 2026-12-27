@@ -35,8 +35,8 @@
 | `{episode_title}` | 集标题（电影为空） | `试播集` |
 | `{air_date}` | 播出/上映日期 `YYYY-MM-DD` | `2008-05-02` |
 | `{resolution}` | 真实分辨率档位（ffprobe：按宽度 ≥3800→2160p、≥2500→1440p、≥1800→1080p、≥1200→720p、≥700→480p，其余 `{height}p`） | `1080p` |
-| `{video_codec}` | 视频编码（ffprobe `codec_name` 规范化：`h264` `hevc` `av1` `vp9` `mpeg2` `vc1` …） | `h264` |
-| `{audio_codec}` | 首条音轨编码（`aac` `ac3` `eac3` `dts` `truehd` `flac` `opus` `mp3` …） | `aac` |
+| `{video_codec}` | 视频编码（ffprobe `codec_name` 按行业标准写法规范化：`AVC` `HEVC` `AV1` `VP9` `MPEG-2` `MPEG-4` `VC-1` `DivX` `XviD` `ProRes` …） | `HEVC` |
+| `{audio_codec}` | 首条音轨编码（按行业标准写法规范化：`AAC` `AC-3` `E-AC-3` `DTS` `TrueHD` `FLAC` `Opus` `Vorbis` `MP3` `ALAC` `PCM` …） | `FLAC` |
 | `{audio_channels}` | 首条音轨声道布局 | `5.1` |
 | `{hdr}` | 动态范围：Dolby Vision → `DV`；PQ→`HDR10`；HLG→`HLG`；否则空 | `HDR10` |
 | `{bitrate}` | 总码率（format.bit_rate，四舍五入到 kbps） | `8452kbps` |
@@ -45,18 +45,19 @@
 | `{group}` | 原文件名中的压制组 | `Sakurato` |
 
 > 所有探测类 token 只来自 ffprobe 的真实输出，绝不根据文件名猜测；ffprobe 不可用/无对应流时该 token 为空（清理阶段去掉空括号）。
+> 元数据大小写遵循行业标准：分辨率 `2160p`/`1080p`（小写 p）、声道 `7.1`/`5.1`、动态范围 `HDR10`/`HLG`/`DV`；编码名称使用标准大小写与连字符（见 `backend/src/media/probe.rs` 的 `normalize_video_codec` / `normalize_audio_codec`），旧版已存库的小写标签在渲染时也会自动规范。
 
 ## 3. 默认模板
 
 | 设置键 | 默认值 |
 |---|---|
-| `movieFolder` | `{title} ({year}) [{tmdbid}]` |
-| `movieFile` | `{title} ({year}) [{tmdbid}] - {resolution} {video_codec} {audio_codec} {hdr}` |
-| `collectionFolder` | `{collection} [{collection_tmdbid}]` |
-| `collectionMovieFolder` | `{title} ({year}) [{tmdbid}]` |
-| `tvFolder` | `{title} ({year}) [{tmdbid}]` |
+| `movieFolder` | `{title} ({year}) [tmdb-{tmdbid}]` |
+| `movieFile` | `{title} ({year}) - {resolution} {video_codec} {audio_codec} {hdr}` |
+| `collectionFolder` | `{collection} [tmdb-{collection_tmdbid}]` |
+| `collectionMovieFolder` | `{title} ({year}) [tmdb-{tmdbid}]` |
+| `tvFolder` | `{title} ({year}) [tmdb-{tmdbid}]` |
 | `seasonFolder` | `Season {season:02}` |
-| `episodeFile` | `{title} - S{season:02}E{episode:02} - {episode_title} [{resolution} {video_codec} {audio_codec} {hdr}]` |
+| `episodeFile` | `{title} - S{season:02}E{episode:02} - {episode_title} - {resolution} {video_codec} {audio_codec} {hdr}` |
 
 扩展名保留原视频扩展名（小写）。
 

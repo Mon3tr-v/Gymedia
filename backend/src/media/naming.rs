@@ -2,7 +2,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 
-use crate::media::probe::MediaProbe;
+use crate::media::probe::{normalize_audio_codec, normalize_video_codec, MediaProbe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -44,8 +44,8 @@ pub const TOKENS: &[TokenInfo] = &[
     TokenInfo { name: "episode_title", example: "试播集", description: "集标题（电影为空）", scopes: FILE_ONLY },
     TokenInfo { name: "air_date", example: "2008-05-02", description: "播出 / 上映日期 YYYY-MM-DD", scopes: FILE_ONLY },
     TokenInfo { name: "resolution", example: "2160p", description: "真实分辨率档位（ffprobe）", scopes: FILE_ONLY },
-    TokenInfo { name: "video_codec", example: "hevc", description: "视频编码（ffprobe）", scopes: FILE_ONLY },
-    TokenInfo { name: "audio_codec", example: "flac", description: "首条音轨编码（ffprobe）", scopes: FILE_ONLY },
+    TokenInfo { name: "video_codec", example: "HEVC", description: "视频编码（ffprobe；标准写法如 AVC / HEVC / AV1）", scopes: FILE_ONLY },
+    TokenInfo { name: "audio_codec", example: "FLAC", description: "首条音轨编码（ffprobe；标准写法如 AAC / FLAC / E-AC-3）", scopes: FILE_ONLY },
     TokenInfo { name: "audio_channels", example: "7.1", description: "首条音轨声道（ffprobe）", scopes: FILE_ONLY },
     TokenInfo { name: "hdr", example: "HDR10", description: "动态范围 HDR10 / HLG / DV（ffprobe）", scopes: FILE_ONLY },
     TokenInfo { name: "bitrate", example: "8452kbps", description: "总码率（ffprobe format.bit_rate）", scopes: FILE_ONLY },
@@ -104,12 +104,14 @@ fn token_value(name: &str, ctx: &NameContext) -> Option<String> {
         "video_codec" => ctx
             .probe
             .as_ref()
-            .and_then(|p| p.video_codec.clone())
+            .and_then(|p| p.video_codec.as_deref())
+            .map(normalize_video_codec)
             .unwrap_or_default(),
         "audio_codec" => ctx
             .probe
             .as_ref()
-            .and_then(|p| p.audio_codec.clone())
+            .and_then(|p| p.audio_codec.as_deref())
+            .map(normalize_audio_codec)
             .unwrap_or_default(),
         "audio_channels" => ctx
             .probe
@@ -348,8 +350,8 @@ mod tests {
             air_date: Some("2008-05-02".into()),
             probe: Some(MediaProbe {
                 resolution: Some("1080p".into()),
-                video_codec: Some("h264".into()),
-                audio_codec: Some("aac".into()),
+                video_codec: Some("AVC".into()),
+                audio_codec: Some("AAC".into()),
                 hdr: None,
                 bitrate_kbps: Some(8452),
                 fps: Some(23.98),
@@ -363,31 +365,47 @@ mod tests {
     #[test]
     fn render_movie_folder() {
         let ctx = sample_ctx();
-        assert_eq!(render("{title} ({year}) [{tmdbid}]", Scope::Folder, &ctx).unwrap(), "钢铁侠 (2008) [1726]");
+        assert_eq!(render("{title} ({year}) [tmdb-{tmdbid}]", Scope::Folder, &ctx).unwrap(), "钢铁侠 (2008) [tmdb-1726]");
     }
 
     #[test]
     fn render_movie_file_cleans_empty() {
         let ctx = sample_ctx();
         let s = render_filename(
-            "{title} ({year}) [{tmdbid}] - {resolution} {video_codec} {audio_codec} {hdr}",
+            "{title} ({year}) - {resolution} {video_codec} {audio_codec} {hdr}",
             Scope::File,
             &ctx,
         )
         .unwrap();
-        assert_eq!(s, "钢铁侠 (2008) [1726] - 1080p h264 aac");
+        assert_eq!(s, "钢铁侠 (2008) - 1080p AVC AAC");
     }
 
     #[test]
     fn render_episode_padding() {
         let ctx = sample_ctx();
         let s = render_filename(
-            "{title} - S{season:02}E{episode:02} - {episode_title} [{resolution} {video_codec} {audio_codec} {hdr}]",
+            "{title} - S{season:02}E{episode:02} - {episode_title} - {resolution} {video_codec} {audio_codec} {hdr}",
             Scope::File,
             &ctx,
         )
         .unwrap();
-        assert_eq!(s, "钢铁侠 - S01E02 - 试播集 [1080p h264 aac]");
+        assert_eq!(s, "钢铁侠 - S01E02 - 试播集 - 1080p AVC AAC");
+    }
+
+    #[test]
+    fn codec_tokens_normalize_legacy_labels() {
+        let mut ctx = sample_ctx();
+        let probe = ctx.probe.as_mut().unwrap();
+        probe.video_codec = Some("hevc".into());
+        probe.audio_codec = Some("flac".into());
+        probe.audio_channels = Some("5.1".into());
+        let s = render(
+            "{resolution} {video_codec} {audio_codec} {audio_channels}",
+            Scope::File,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(s, "1080p HEVC FLAC 5.1");
     }
 
     #[test]

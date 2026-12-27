@@ -7,9 +7,9 @@
 ```text
 <新视频主名>.<lang1>[.<lang2>...] <原扩展名>
 例：
-  钢铁侠 (2008) [1726] - 1080p h264 aac.chs.ass
-  钢铁侠 (2008) [1726] - 1080p h264 aac.cht.ass
-  绝命毒师 - S01E01 - 试播集 [1080p h264 aac].jpn.chs.ass
+  钢铁侠 (2008) - 1080p AVC AAC.chs.ass
+  钢铁侠 (2008) - 1080p AVC AAC.cht.ass
+  绝命毒师 - S01E01 - 试播集 - 1080p AVC AAC.jpn.chs.ass
 ```
 
 - 语言标签：`chs`（简体中文）、`cht`（繁体中文）、`jpn`（日语）、`eng`（英语）、`kor`（韩语）等小写 ISO639-2/B 风格代码。
