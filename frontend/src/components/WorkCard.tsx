@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Clock, EyeOff } from "lucide-react";
-import { cn, KIND_LABEL } from "@/lib/utils";
+import { cn, KIND_LABEL, kindRootDir, workCloudPath } from "@/lib/utils";
 import type { Work } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/switch";
@@ -112,8 +112,16 @@ export function WorkCard({
 
         <div
           className="mt-2 flex items-center gap-1 truncate font-mono text-[11px] text-slate-400"
-          title={work.category ? `${work.category}/${work.folderName}` : work.folderName}
+          title={workCloudPath(work.kind, work.category, work.folderName)}
         >
+          {kindRootDir(work.kind) && (
+            <>
+              <span className="shrink-0 font-sans text-[10px] font-medium text-slate-500">
+                {kindRootDir(work.kind)}
+              </span>
+              <span className="text-slate-300">/</span>
+            </>
+          )}
           {work.category && (
             <>
               <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-indigo-600">

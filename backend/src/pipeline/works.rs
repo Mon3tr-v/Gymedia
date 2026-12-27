@@ -430,14 +430,15 @@ pub async fn sync_work_location(state: &AppState, work_id: i64) -> AppResult<Wor
         .ok_or_else(|| AppError::internal(format!("作品状态异常: {}", work.status)))?;
     let _src_dir = dirs.require_flow(src_flow)?;
     let dst_dir = dirs.require_flow(desired)?;
-    let dst_container = mover::ensure_category_parent_cached(
+    let dst_container = mover::ensure_work_parent_cached(
         &state.guangya,
         &dst_dir.id,
+        &work.kind,
         &work.category,
         Some(&state.dir_cache),
     )
     .await
-    .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
+    .map_err(|e| AppError::upstream(format!("创建类型/分类目录失败: {e}")))?;
 
     let mut old_parent: Option<String> = None;
     let new_folder_id = if let Some(fid) = work.folder_id.as_ref().filter(|f| !f.is_empty()) {
@@ -452,6 +453,7 @@ pub async fn sync_work_location(state: &AppState, work_id: i64) -> AppResult<Wor
         mover::ensure_work_folder(
             &state.guangya,
             &dst_dir.id,
+            &work.kind,
             &work.category,
             &work.folder_name,
             Some(&state.dir_cache),
@@ -522,14 +524,15 @@ async fn confirm_work_inner(
         .as_ref()
         .filter(|f| !f.is_empty())
         .ok_or_else(|| AppError::conflict("作品缺少云盘目录信息，无法移动"))?;
-    let lib_container = mover::ensure_category_parent_cached(
+    let lib_container = mover::ensure_work_parent_cached(
         &state.guangya,
         &library.id,
+        &work.kind,
         &work.category,
         Some(&state.dir_cache),
     )
     .await
-    .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
+    .map_err(|e| AppError::upstream(format!("创建类型/分类目录失败: {e}")))?;
     // 移动前记录旧父目录（中转站分类目录），移动后只沿该父链向上清理空目录
     let old_parent = state.guangya.parent_id_of(folder_id).await.ok().flatten();
     let new_id = mover::move_folder_merge(&state.guangya, folder_id, &work.folder_name, &lib_container)

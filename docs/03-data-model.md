@@ -57,9 +57,9 @@
 | title / original_title | TEXT | 标题（zh-CN）与原始标题 |
 | year | INT | 年份 |
 | poster_path / overview | TEXT | TMDB 海报路径与简介 |
-| folder_name | TEXT | 作品目录名（相对 `<流转目录>/<分类>/`） |
+| folder_name | TEXT | 作品目录名（相对 `<流转目录>/<类型顶层目录>/<分类?>/`） |
 | folder_id | TEXT | 作品自身目录的云盘 ID（状态/分类变化时移动该目录） |
-| category | TEXT | 分类目录名（`<流转目录>/<分类>/<folder_name>`）；空字符串表示未启用分类或未命中 |
+| category | TEXT | 分类目录名（`<流转目录>/<类型顶层目录>/<分类>/<folder_name>`）；空字符串表示未启用分类或未命中 |
 | status | TEXT | `incomplete` / `staged` / `library` |
 | needs_attention | BOOLEAN | 定时刷新发现“未播→已播/新内容”时置 true |
 | attention_note | TEXT | 提醒摘要 |
@@ -98,7 +98,7 @@
 | forced | BOOLEAN | 是否来自手动指定 |
 | work_id / work_item_id | BIGINT | 所属作品与条目 |
 | season_number / episode_number / episode_end | INT | 季集与多集范围（E01-E02） |
-| renamed_name / target_dir | TEXT | 重命名后的文件名 / 目标相对目录 |
+| renamed_name / target_dir | TEXT | 重命名后的文件名 / 目标相对目录（含类型顶层目录，如 `TV Shows/日漫/<作品>/Season 01`、`Movies/动画电影/<作品>`、`Collections/动画电影/<系列>/<电影>`） |
 
 ### companion_files（伴随文件）
 记录与视频同主名的字幕/音轨/字体（以及 Fonts 目录内字体）的处理结果：`media_file_id`、`cloud_file_id`、`parent_id`、`original_name`、`role(subtitle|audio|font)`、`lang_tags`（如 `jpn.chs`）、`target_name`、`moved`。`moved=false` 表示移动/改名未全部完成：扫描结束的自动补齐会按记录重新定位云盘文件并串行改名后置为 `true`，无法修复时保持 `false` 并写告警。

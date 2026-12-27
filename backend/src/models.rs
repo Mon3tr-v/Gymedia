@@ -124,3 +124,69 @@ pub struct AlertRow {
     pub read: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
+
+/// 媒体类型顶层目录名（英文）：位于 staging/incomplete/library 下，分类/作品目录之上。
+/// 剧集 → `TV Shows`，电影 → `Movies`，系列合集 → `Collections`。
+pub fn kind_root_dir(kind: &str) -> &'static str {
+    match kind {
+        "tv" => "TV Shows",
+        "movie" => "Movies",
+        "collection" => "Collections",
+        _ => "Other",
+    }
+}
+
+/// 媒体文件相对所属流转目录的目录路径：`<类型顶层目录>/<分类?>/<作品目录...>`。
+pub fn relative_target_dir(kind: &str, category: &str, segments: &[String]) -> String {
+    let mut parts: Vec<&str> = vec![kind_root_dir(kind)];
+    let c = category.trim();
+    if !c.is_empty() {
+        parts.push(c);
+    }
+    for seg in segments {
+        parts.push(seg.as_str());
+    }
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_root_dirs_are_english() {
+        assert_eq!(kind_root_dir("tv"), "TV Shows");
+        assert_eq!(kind_root_dir("movie"), "Movies");
+        assert_eq!(kind_root_dir("collection"), "Collections");
+        assert_eq!(kind_root_dir("unknown"), "Other");
+    }
+
+    #[test]
+    fn relative_target_dir_includes_type_then_optional_category() {
+        let segs_tv = vec![
+            "胆大党 (2024) [240411]".to_string(),
+            "Season 01".to_string(),
+        ];
+        assert_eq!(
+            relative_target_dir("tv", "日漫", &segs_tv),
+            "TV Shows/日漫/胆大党 (2024) [240411]/Season 01"
+        );
+        assert_eq!(
+            relative_target_dir("tv", "  ", &segs_tv),
+            "TV Shows/胆大党 (2024) [240411]/Season 01"
+        );
+        let segs_movie = vec!["维珍朋克：发条女孩 (2025) [1360829]".to_string()];
+        assert_eq!(
+            relative_target_dir("movie", "动画电影", &segs_movie),
+            "Movies/动画电影/维珍朋克：发条女孩 (2025) [1360829]"
+        );
+        let segs_col = vec![
+            "名侦探柯南剧场版（系列） [39199]".to_string(),
+            "名侦探柯南：唐红的恋歌 (2017) [438058]".to_string(),
+        ];
+        assert_eq!(
+            relative_target_dir("collection", "动画电影", &segs_col),
+            "Collections/动画电影/名侦探柯南剧场版（系列） [39199]/名侦探柯南：唐红的恋歌 (2017) [438058]"
+        );
+    }
+}

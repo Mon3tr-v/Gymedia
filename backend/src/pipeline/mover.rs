@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
 use crate::guangya::{CloudFile, GuangyaManager};
+use crate::models::kind_root_dir;
 
 pub struct EnsuredPath {
     pub top_id: String,
@@ -331,41 +332,36 @@ fn cleanup_dir_bottom_up<'a>(
     })
 }
 
-/// Ensures the category folder (when non-empty) under a flow directory and returns its id.
-/// With classification disabled (`category` empty) this is just the flow directory itself.
-pub async fn ensure_category_parent(
+/// 确保作品父容器目录：`<flow>/<类型顶层目录>/<分类?>`，返回容器目录 ID。
+/// 类型顶层目录：TV Shows / Movies / Collections；分类为空时容器就是类型顶层目录本身。
+pub async fn ensure_work_parent_cached(
     g: &GuangyaManager,
     flow_dir_id: &str,
-    category: &str,
-) -> AppResult<String> {
-    ensure_category_parent_cached(g, flow_dir_id, category, None).await
-}
-
-pub async fn ensure_category_parent_cached(
-    g: &GuangyaManager,
-    flow_dir_id: &str,
+    kind: &str,
     category: &str,
     cache: Option<&DirCache>,
 ) -> AppResult<String> {
+    let mut segments = vec![kind_root_dir(kind).to_string()];
     let c = category.trim();
-    if c.is_empty() {
-        return Ok(flow_dir_id.to_string());
+    if !c.is_empty() {
+        segments.push(c.to_string());
     }
-    Ok(ensure_folder_path_cached(g, flow_dir_id, &[c.to_string()], cache)
+    Ok(ensure_folder_path_cached(g, flow_dir_id, &segments, cache)
         .await?
         .leaf_id)
 }
 
-/// Ensures `<flow>/<category?>/<folder_name>` and returns the id of the work folder itself.
-/// 传入共享 `DirCache` 时复用分类目录查找结果，避免每个作品都重新列目录。
+/// Ensures `<flow>/<类型顶层目录>/<分类?>/<folder_name>` and returns the id of the work folder itself.
+/// 传入共享 `DirCache` 时复用类型/分类/作品目录查找结果，避免每个作品都重新列目录。
 pub async fn ensure_work_folder(
     g: &GuangyaManager,
     flow_dir_id: &str,
+    kind: &str,
     category: &str,
     folder_name: &str,
     cache: Option<&DirCache>,
 ) -> AppResult<String> {
-    let parent = ensure_category_parent_cached(g, flow_dir_id, category, cache).await?;
+    let parent = ensure_work_parent_cached(g, flow_dir_id, kind, category, cache).await?;
     Ok(ensure_folder_path_cached(g, &parent, &[folder_name.to_string()], cache)
         .await?
         .top_id)

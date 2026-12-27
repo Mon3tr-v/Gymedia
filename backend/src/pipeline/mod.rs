@@ -1603,15 +1603,16 @@ async fn place_and_finish(
         let dst_dir = ctx.dirs.require_flow(desired)?;
         let category = plan.category.clone();
 
-        // 目标分类目录（分类为空时就是流转目录本身）
-        let container_id = mover::ensure_category_parent_cached(
+        // 目标父容器：<流转目录>/<类型顶层目录>/<分类?>（分类为空时为类型顶层目录）
+        let container_id = mover::ensure_work_parent_cached(
             &state.guangya,
             &dst_dir.id,
+            &work.kind,
             &category,
             Some(ctx.dir_cache.as_ref()),
         )
         .await
-        .map_err(|e| AppError::upstream(format!("准备分类目录失败：{e}")))?;
+        .map_err(|e| AppError::upstream(format!("准备类型/分类目录失败：{e}")))?;
 
         let mut folder_id = work.folder_id.clone().filter(|s| !s.is_empty());
 
@@ -1654,12 +1655,7 @@ async fn place_and_finish(
                 .map_err(|e| AppError::upstream(format!("重命名视频文件失败：{e}")))?;
         }
 
-        let mut target_segments: Vec<String> = Vec::with_capacity(plan.segments.len() + 1);
-        if !category.is_empty() {
-            target_segments.push(category.clone());
-        }
-        target_segments.extend(plan.segments.iter().cloned());
-        let target_dir = target_segments.join("/");
+        let target_dir = crate::models::relative_target_dir(&work.kind, &category, &plan.segments);
         sqlx::query(
             "UPDATE media_files SET status = $1, parent_id = $2, name = $3, renamed_name = $4, target_dir = $5, \
              work_id = $6, work_item_id = $7, tmdb_type = $8, tmdb_id = $9, season_number = $10, episode_number = $11, \
@@ -1974,6 +1970,17 @@ async fn place_and_finish(
                 .await
                 .map(|s| if s.complete { "staged" } else { "incomplete" })
                 .unwrap_or("incomplete");
+            let log_kind = works::get_work(&state.pool, plan.work_id)
+                .await
+                .map(|w| w.kind)
+                .unwrap_or_else(|_| {
+                    if plan.tmdb_type == "tv" { "tv".to_string() } else { "movie".to_string() }
+                });
+            let log_target = crate::models::relative_target_dir(
+                &log_kind,
+                &plan.category,
+                &plan.segments,
+            );
             log_activity(
                 state,
                 "info",
@@ -1983,12 +1990,12 @@ async fn place_and_finish(
                     plan.work_title,
                     row.name,
                     if status == "staged" { "中转站" } else { "不完整目录" },
-                    plan.segments.join("/")
+                    log_target
                 ),
                 Some(json!({
                     "mediaId": media_id,
                     "workId": plan.work_id,
-                    "targetDir": plan.segments.join("/"),
+                    "targetDir": log_target,
                     "targetName": plan.final_name,
                 })),
             )

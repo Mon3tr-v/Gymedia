@@ -48,6 +48,25 @@ export const KIND_LABEL: Record<string, string> = {
   tv: "剧集",
 };
 
+/** 作品在流转目录下的英文类型顶层目录，与后端 kind_root_dir 保持一致。 */
+export function kindRootDir(kind?: string | null): string {
+  switch (kind) {
+    case "tv":
+      return "TV Shows";
+    case "movie":
+      return "Movies";
+    case "collection":
+      return "Collections";
+    default:
+      return "";
+  }
+}
+
+export function workCloudPath(kind?: string | null, category?: string | null, folderName?: string | null): string {
+  const parts = [kindRootDir(kind), (category || "").trim(), (folderName || "").trim()].filter(Boolean);
+  return parts.join("/");
+}
+
 export const STATUS_LABEL: Record<string, string> = {
   staged: "中转站",
   incomplete: "不完整",

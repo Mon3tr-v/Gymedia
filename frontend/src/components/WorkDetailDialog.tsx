@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useAppEvents } from "@/lib/sse";
 import { isJobFinal, useJobs } from "@/lib/jobs";
-import { KIND_LABEL, cn, formatBytes, formatTime } from "@/lib/utils";
+import { KIND_LABEL, cn, formatBytes, formatTime, workCloudPath } from "@/lib/utils";
 import type { Job, MediaFile, WorkDetail, WorkItem } from "@/lib/types";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -271,7 +271,7 @@ export function WorkDetailDialog({
                     <div className="mt-1.5 truncate text-[11px] text-slate-500 sm:text-xs">
                       目录：
                       <span className="font-mono">
-                        {detail.category ? `${detail.category}/${detail.folderName}` : detail.folderName}
+                        {workCloudPath(detail.kind, detail.category, detail.folderName)}
                       </span>{" "}
                       · 更新于 {formatTime(detail.updatedAt)}
                     </div>
