@@ -402,7 +402,8 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
             j.current = format!("正在处理《{title}》…");
         })
         .await;
-        match works::confirm_work(&state, *id).await {
+        // 批量内每个作品只移动目录 + 局部清理；自动同步统一放在整批结束后触发一次
+        match works::confirm_work_without_auto_sync(&state, *id).await {
             Ok(w) => succeeded.push(json!({ "id": id, "title": w.title })),
             Err(e) => failed.push(json!({ "id": id, "title": title, "message": e.to_string() })),
         }
@@ -419,6 +420,11 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
     }
     let sc = succeeded.len() as i64;
     let fc = failed.len() as i64;
+    let strm_sync_started = if !succeeded.is_empty() {
+        crate::strm::spawn_library_auto_sync(&state).await
+    } else {
+        false
+    };
     let status = ops::final_status(sc, fc);
     let first_err = failed
         .first()
@@ -437,7 +443,7 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
         &job_id,
         status,
         msg,
-        json!({ "succeeded": succeeded, "failed": failed }),
+        json!({ "succeeded": succeeded, "failed": failed, "strmSyncStarted": strm_sync_started }),
     )
     .await;
 }

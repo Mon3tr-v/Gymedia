@@ -43,7 +43,7 @@ complete  = missing 为空
 - 文件落盘时根据完整度直接写入 `incomplete` 或 `staging` 目录，并记录作品顶层目录的云盘 `folder_id`。
 - 非 `library` 作品每次完整度变化（忽略/取消忽略、刷新同步）都会调用 `sync_work_location`：完整 → `staged`，不完整 → `incomplete`，状态变化时移动作品顶层文件夹；目标目录若已有同名文件夹则合并移动子项。归位落盘过程中（如补齐最后一个缺失集）作品状态发生变化时，也会同步更新该作品下所有已有媒体文件的状态，避免混合残留旧状态。
 - `library` 作品不再参与自动流转，也不会被刷新任务改动。
-- 合并/移动完成后清理空目录（不清理流转目录本身）。
+- 合并/移动完成后仅沿旧父目录向上局部清理空目录（不清理流转目录本身，也不遍历 root 下其它目录）。
 
 ## 5. 未播内容提醒
 
@@ -61,7 +61,7 @@ complete  = missing 为空
 
 - 忽略/取消忽略单条目：`POST /api/works/{id}/items/{itemId}/ignore { ignored }`
 - 忽略/取消忽略某季全部缺失集：`POST /api/works/{id}/seasons/{season}/ignore { ignored }`
-- 中转站确认入库：`POST /api/works/{id}/confirm`、`POST /api/works/confirm`（批量）；开启「入库后自动同步」时会顺带触发一次后台 STRM 同步
+- 中转站确认入库：`POST /api/works/{id}/confirm`、`POST /api/works/confirm`（批量）；开启「入库后自动同步」时单作品入库后触发一次后台 STRM 同步，批量确认在整批所有作品处理完后统一触发一次
 - 手动刷新：`POST /api/works/refresh`
 
 ## 7. 代码位置

@@ -135,8 +135,11 @@ pub async fn delete_work(state: &AppState, work_id: i64, delete_files: bool) -> 
         .fetch_all(&state.pool)
         .await?;
     let mut cloud_targets = 0usize;
+    // 记录被删作品目录的父目录，删除后只沿这条父链向上清理空目录（避免全盘遍历上千目录）
+    let mut folder_old_parent: Option<String> = None;
     if delete_files {
         if let Some(fid) = work.folder_id.as_ref().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+            folder_old_parent = state.guangya.parent_id_of(fid).await.ok().flatten();
             delete_cloud_one_tolerant(state, fid).await?;
             cloud_targets = 1;
         } else {
@@ -186,7 +189,12 @@ pub async fn delete_work(state: &AppState, work_id: i64, delete_files: bool) -> 
 
     let mut strm_sync_started = false;
     if delete_files {
-        let _ = cleanup_flow_dirs(state).await;
+        if let Some(pid) = folder_old_parent.as_deref() {
+            let _ = cleanup_old_parent_upward(state, pid).await;
+        } else {
+            // 无目录信息（逐文件删除）或取父失败时，退回仅遍历 5 个流转目录的清理
+            let _ = cleanup_flow_dirs(state).await;
+        }
         strm_sync_started = crate::strm::spawn_sync(state.clone());
     }
     publish(
@@ -303,6 +311,7 @@ pub async fn cleanup_old_parent_upward(state: &AppState, start_id: &str) -> usiz
     removed
 }
 
+/// 清理 5 个流转目录内部的空目录（不遍历云盘根目录下的其它用户目录，如 `/ready`）。
 pub async fn cleanup_flow_dirs(state: &AppState) -> AppResult<usize> {
     let dirs = settings::load_directories(&state.pool).await?;
     let Some(root) = dirs.root.as_ref() else {
@@ -313,14 +322,19 @@ pub async fn cleanup_flow_dirs(state: &AppState) -> AppResult<usize> {
     }
     let mut protected: HashSet<String> = HashSet::new();
     protected.insert(root.id.clone());
+    let mut roots: Vec<String> = Vec::new();
     for flow in FlowDir::ALL {
         if let Some(d) = dirs.get(flow) {
             if !d.id.is_empty() {
                 protected.insert(d.id.clone());
+                roots.push(d.id.clone());
             }
         }
     }
-    match mover::cleanup_empty_dirs(&state.guangya, &root.id, &protected).await {
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    match mover::cleanup_empty_dirs(&state.guangya, &roots, &protected).await {
         Ok(n) => {
             if n > 0 {
                 state.dir_cache.clear();
@@ -416,20 +430,34 @@ pub async fn sync_work_location(state: &AppState, work_id: i64) -> AppResult<Wor
         .ok_or_else(|| AppError::internal(format!("作品状态异常: {}", work.status)))?;
     let _src_dir = dirs.require_flow(src_flow)?;
     let dst_dir = dirs.require_flow(desired)?;
-    let dst_container = mover::ensure_category_parent(&state.guangya, &dst_dir.id, &work.category)
-        .await
-        .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
+    let dst_container = mover::ensure_category_parent_cached(
+        &state.guangya,
+        &dst_dir.id,
+        &work.category,
+        Some(&state.dir_cache),
+    )
+    .await
+    .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
 
+    let mut old_parent: Option<String> = None;
     let new_folder_id = if let Some(fid) = work.folder_id.as_ref().filter(|f| !f.is_empty()) {
+        // 移动前记录旧父目录，移动后只沿该父链向上清理空目录
+        old_parent = state.guangya.parent_id_of(fid).await.ok().flatten();
         let nid = mover::move_folder_merge(&state.guangya, fid, &work.folder_name, &dst_container)
             .await
             .map_err(|e| AppError::upstream(format!("移动作品目录失败: {e}")))?;
         state.dir_cache.clear();
         nid
     } else {
-        mover::ensure_work_folder(&state.guangya, &dst_dir.id, &work.category, &work.folder_name)
-            .await
-            .map_err(|e| AppError::upstream(format!("创建作品目录失败: {e}")))?
+        mover::ensure_work_folder(
+            &state.guangya,
+            &dst_dir.id,
+            &work.category,
+            &work.folder_name,
+            Some(&state.dir_cache),
+        )
+        .await
+        .map_err(|e| AppError::upstream(format!("创建作品目录失败: {e}")))?
     };
     let updated: WorkRow = sqlx::query_as(
         "UPDATE works SET status = $1, folder_id = $2, updated_at = now() WHERE id = $3 RETURNING *",
@@ -444,7 +472,9 @@ pub async fn sync_work_location(state: &AppState, work_id: i64) -> AppResult<Wor
         .bind(work_id)
         .execute(&state.pool)
         .await?;
-    let _ = cleanup_flow_dirs(state).await;
+    if let Some(pid) = old_parent.as_deref() {
+        let _ = cleanup_old_parent_upward(state, pid).await;
+    }
     emit_work(state, work_id).await;
     let msg = if stats.complete {
         format!("《{}》已完整，移入中转站", work.title)
@@ -465,7 +495,21 @@ fn status_to_flow(status: &str) -> Option<FlowDir> {
 }
 
 /// User confirms a staging work → move folder from staging to library.
+/// 单作品确认默认在入库后触发一次 STRM 自动同步。
 pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<WorkRow> {
+    confirm_work_inner(state, work_id, true).await
+}
+
+/// 批量确认入库使用：不在此处触发自动同步，由批次结束后统一触发一次。
+pub async fn confirm_work_without_auto_sync(state: &AppState, work_id: i64) -> AppResult<WorkRow> {
+    confirm_work_inner(state, work_id, false).await
+}
+
+async fn confirm_work_inner(
+    state: &AppState,
+    work_id: i64,
+    auto_sync: bool,
+) -> AppResult<WorkRow> {
     let work = get_work(&state.pool, work_id).await?;
     if work.status != "staged" {
         return Err(AppError::conflict("只有中转站中的作品可以确认入库"));
@@ -478,9 +522,16 @@ pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<WorkRow> 
         .as_ref()
         .filter(|f| !f.is_empty())
         .ok_or_else(|| AppError::conflict("作品缺少云盘目录信息，无法移动"))?;
-    let lib_container = mover::ensure_category_parent(&state.guangya, &library.id, &work.category)
-        .await
-        .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
+    let lib_container = mover::ensure_category_parent_cached(
+        &state.guangya,
+        &library.id,
+        &work.category,
+        Some(&state.dir_cache),
+    )
+    .await
+    .map_err(|e| AppError::upstream(format!("创建分类目录失败: {e}")))?;
+    // 移动前记录旧父目录（中转站分类目录），移动后只沿该父链向上清理空目录
+    let old_parent = state.guangya.parent_id_of(folder_id).await.ok().flatten();
     let new_id = mover::move_folder_merge(&state.guangya, folder_id, &work.folder_name, &lib_container)
         .await
         .map_err(|e| AppError::upstream(format!("移入媒体库失败: {e}")))?;
@@ -496,7 +547,9 @@ pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<WorkRow> 
         .bind(work_id)
         .execute(&state.pool)
         .await?;
-    let _ = cleanup_flow_dirs(state).await;
+    if let Some(pid) = old_parent.as_deref() {
+        let _ = cleanup_old_parent_upward(state, pid).await;
+    }
     emit_work(state, work_id).await;
     log_activity(
         state,
@@ -507,7 +560,9 @@ pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<WorkRow> 
     )
     .await;
     // 设置项「入库后自动同步」开启时，入库后后台触发一次 STRM 同步（内容跟随字幕/字体/音轨/NFO 开关）
-    let _ = crate::strm::spawn_library_auto_sync(state).await;
+    if auto_sync {
+        let _ = crate::strm::spawn_library_auto_sync(state).await;
+    }
     Ok(updated)
 }
 

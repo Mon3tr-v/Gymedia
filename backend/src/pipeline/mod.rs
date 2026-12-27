@@ -735,42 +735,62 @@ pub async fn repair_unmoved_companions(state: &AppState) -> AppResult<(usize, us
     let mut fixed = 0usize;
     let mut failed = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    // 同一目录只列一次：批量失败后可能有几十个字幕需要补齐，避免逐条重复 list 父目录
+    let mut by_parent: std::collections::HashMap<String, Vec<(i64, String, String)>> =
+        std::collections::HashMap::new();
+    let mut parent_order: Vec<String> = Vec::new();
     for (id, cloud_file_id, parent_id, target_name) in rows {
-        let expected = target_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(target_name.as_str())
-            .to_string();
-        let current_name = match state.guangya.list_all(&parent_id).await {
-            Ok(files) => files
-                .into_iter()
-                .find(|f| f.file_id == cloud_file_id)
-                .map(|f| f.file_name),
-            Err(e) => {
-                failed += 1;
-                failures.push(format!("读取目录失败（{target_name}）：{e}"));
-                continue;
-            }
-        };
-        let Some(current_name) = current_name else {
-            failed += 1;
-            failures.push(format!("云盘目录中未找到文件：{target_name}"));
-            continue;
-        };
-        if current_name != expected {
-            if let Err(e) = state.guangya.rename(&cloud_file_id, &expected).await {
-                failed += 1;
-                failures.push(format!("重命名 {current_name} 失败：{e}"));
-                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-                continue;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        if !by_parent.contains_key(&parent_id) {
+            parent_order.push(parent_id.clone());
         }
-        sqlx::query("UPDATE companion_files SET moved = true WHERE id = $1")
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
-        fixed += 1;
+        by_parent
+            .entry(parent_id)
+            .or_default()
+            .push((id, cloud_file_id, target_name));
+    }
+    for parent_id in parent_order {
+        let items = by_parent.remove(&parent_id).unwrap_or_default();
+        let files = match state.guangya.list_all(&parent_id).await {
+            Ok(files) => files,
+            Err(e) => {
+                for (_, _, target_name) in items {
+                    failed += 1;
+                    failures.push(format!("读取目录失败（{target_name}）：{e}"));
+                }
+                continue;
+            }
+        };
+        let name_by_id: std::collections::HashMap<&str, &str> = files
+            .iter()
+            .filter(|f| !f.is_dir)
+            .map(|f| (f.file_id.as_str(), f.file_name.as_str()))
+            .collect();
+        for (id, cloud_file_id, target_name) in items {
+            let expected = target_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(target_name.as_str())
+                .to_string();
+            let Some(current_name) = name_by_id.get(cloud_file_id.as_str()).copied() else {
+                failed += 1;
+                failures.push(format!("云盘目录中未找到文件：{target_name}"));
+                continue;
+            };
+            if current_name != expected {
+                if let Err(e) = state.guangya.rename(&cloud_file_id, &expected).await {
+                    failed += 1;
+                    failures.push(format!("重命名 {current_name} 失败：{e}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    continue;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            }
+            sqlx::query("UPDATE companion_files SET moved = true WHERE id = $1")
+                .bind(id)
+                .execute(&state.pool)
+                .await?;
+            fixed += 1;
+        }
     }
     if fixed > 0 || failed > 0 {
         let msg = if failures.is_empty() {
@@ -2025,7 +2045,13 @@ async fn fail_media_file(
     let mut new_parent: Option<String> = None;
     if let Some(failed) = dirs.get(FlowDir::Failed) {
         let moved = async {
-            let ensured = mover::ensure_folder_path(&state.guangya, &failed.id, &[sub.to_string()]).await?;
+            let ensured = mover::ensure_folder_path_cached(
+                &state.guangya,
+                &failed.id,
+                &[sub.to_string()],
+                Some(ctx.dir_cache.as_ref()),
+            )
+            .await?;
             let mut ids = vec![file.file_id.clone()];
             let mut source_dirs = vec![file.parent_id.clone()];
             let video_stem = subtitle::stem_of(&file.file_name);

@@ -98,9 +98,9 @@
 |---|---|---|
 | GET | `/api/works?status=staged&kind=&q=` | 列表，每项为作品字段 + `stats` + `missingPreview`；`status` 缺省或 `all` 表示不过滤 |
 | GET | `/api/works/{id}` | 作品详情：作品字段（含 `category` 分类目录名）+ `stats` + `items[]` + `files[]`（关联媒体文件：`originalName` 原始文件名、`renamedName`/`name` 当前文件名、`tmdbType/tmdbId/seasonNumber/episodeNumber`、大小等，用于展示与重匹配） |
-| DELETE | `/api/works/{id}?deleteFiles=true\|false` | 删除作品记录（后台任务，立即返回 `{job}`）：后台删除作品、work_items、媒体文件映射、伴随文件记录（提醒随作品级联删除）；`deleteFiles=true` 时先删除云盘上的作品目录（无目录 ID 时删除各媒体/伴随云文件；云端 143/149 不存在视为已清理，其他错误中止且不删记录），删除后清理空目录并后台触发一次 STRM 同步（清理本地 .strm 及 NFO/图片等元数据）。任务 `result` 为 `{ok, workId, deleteFiles, mediaRecords, cloudTargets, strmSyncStarted}` |
-| POST | `/api/works/{id}/confirm` | 中转站确认入库（仅 `staged` 可确认，否则立即 409）；立即创建后台任务返回 `{job}`（同作品已有运行中任务时复用）。后台把作品目录移入媒体库、更新状态并清理空目录；若开启 `strm.autoSyncLibrary` 且配置了源目录与外部访问地址，还会后台触发一次 STRM 同步（同步内容跟随字幕/字体/音轨/NFO 开关） |
-| POST | `/api/works/confirm` | body `{ids:[]}` 批量确认入库；立即创建后台任务返回 `{job}`（总数为去重后的作品数，逐作品串行执行）。完成时 `result = {succeeded:[{id,title}], failed:[{id,title,message}]}`，部分失败时任务状态 `partial` |
+| DELETE | `/api/works/{id}?deleteFiles=true\|false` | 删除作品记录（后台任务，立即返回 `{job}`）：后台删除作品、work_items、媒体文件映射、伴随文件记录（提醒随作品级联删除）；`deleteFiles=true` 时先删除云盘上的作品目录（无目录 ID 时删除各媒体/伴随云文件；云端 143/149 不存在视为已清理，其他错误中止且不删记录），删除后有目录信息时仅沿旧父目录向上局部清理空目录（无目录信息时仅清理 5 个流转目录内部），并后台触发一次 STRM 同步（清理本地 .strm 及 NFO/图片等元数据）。任务 `result` 为 `{ok, workId, deleteFiles, mediaRecords, cloudTargets, strmSyncStarted}` |
+| POST | `/api/works/{id}/confirm` | 中转站确认入库（仅 `staged` 可确认，否则立即 409）；立即创建后台任务返回 `{job}`（同作品已有运行中任务时复用）。后台把作品目录移入媒体库、更新状态，并沿旧父目录向上局部清理空目录；若开启 `strm.autoSyncLibrary` 且配置了源目录与外部访问地址，还会后台触发一次 STRM 同步（同步内容跟随字幕/字体/音轨/NFO 开关） |
+| POST | `/api/works/confirm` | body `{ids:[]}` 批量确认入库；立即创建后台任务返回 `{job}`（总数为去重后的作品数，逐作品串行执行）。每个作品移入媒体库并沿旧父目录局部清理空目录，不在单作品内触发自动同步；整批结束后若有成功作品且开启自动同步，统一触发一次 STRM 同步。完成时 `result = {succeeded:[{id,title}], failed:[{id,title,message}], strmSyncStarted}`，部分失败时任务状态 `partial` |
 | POST | `/api/works/{id}/items/{itemId}/ignore` | body `{ignored: bool}`；切换单条目忽略并重算完整度，立即返回后台任务 `{job}`（`meta={workId,itemId,ignored}`）；后台完成状态同步与可能的位置移动 |
 | POST | `/api/works/{id}/seasons/{season}/ignore` | body `{ignored: bool}`；批量忽略/取消忽略该季所有**缺失**集，立即返回后台任务 `{job}`（`meta={workId,season,ignored}`） |
 | POST | `/api/works/refresh` | 手动触发全部非 library 作品的 TMDB 同步（后台任务，立即返回 `{job}`；全局同键任务复用）；后台逐个检查并更新条目/提醒/位置，完成时 `result = {checked, changed, failed}` |

@@ -270,16 +270,24 @@ pub async fn cleanup_empty_ancestors_upward(
     removed
 }
 
-/// Recursively removes empty folders under `root_id` in a single bottom-up traversal.
+/// Recursively removes empty folders under each root in `root_ids` in bottom-up traversals.
 /// Ids in `protected` (root itself + the 5 flow dirs) are never removed.
 /// Folders are deleted through the cloud recycle bin (never permanently).
+/// 只遍历传入的流转目录（staging/incomplete/failed/library/inbox），不会触碰云盘根目录下
+/// 其它用户目录（如 `/ready`），避免全根遍历带来的上千次请求与潜在误删。
 pub async fn cleanup_empty_dirs(
     g: &GuangyaManager,
-    root_id: &str,
+    root_ids: &[String],
     protected: &HashSet<String>,
 ) -> AppResult<usize> {
     let mut removed = 0usize;
-    cleanup_dir_bottom_up(g, root_id, protected, 0, &mut removed).await;
+    for root_id in root_ids {
+        if root_id.trim().is_empty() {
+            continue;
+        }
+        // 传入的根（流转目录）受保护不会被删除，但会清理其内部空目录
+        cleanup_dir_bottom_up(g, root_id, protected, 0, &mut removed).await;
+    }
     Ok(removed)
 }
 
@@ -349,14 +357,18 @@ pub async fn ensure_category_parent_cached(
 }
 
 /// Ensures `<flow>/<category?>/<folder_name>` and returns the id of the work folder itself.
+/// 传入共享 `DirCache` 时复用分类目录查找结果，避免每个作品都重新列目录。
 pub async fn ensure_work_folder(
     g: &GuangyaManager,
     flow_dir_id: &str,
     category: &str,
     folder_name: &str,
+    cache: Option<&DirCache>,
 ) -> AppResult<String> {
-    let parent = ensure_category_parent(g, flow_dir_id, category).await?;
-    Ok(ensure_folder_path(g, &parent, &[folder_name.to_string()]).await?.top_id)
+    let parent = ensure_category_parent_cached(g, flow_dir_id, category, cache).await?;
+    Ok(ensure_folder_path_cached(g, &parent, &[folder_name.to_string()], cache)
+        .await?
+        .top_id)
 }
 
 #[cfg(test)]
