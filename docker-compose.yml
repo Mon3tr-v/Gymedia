@@ -40,6 +40,11 @@ services:
       REDIS_URL: redis://redis:6379
       APP_SECRET: ${APP_SECRET:?请在 .env 中设置 APP_SECRET}
       JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
+      # 可选：/playgy 签名专用密钥与链接有效期（留空使用默认：由 APP_SECRET 派生 / 30 天）
+      PLAYGY_SECRET: ${PLAYGY_SECRET:-}
+      PLAYGY_URL_TTL_SECS: ${PLAYGY_URL_TTL_SECS:-}
+      GUANGYA_MIN_INTERVAL_MS: ${GUANGYA_MIN_INTERVAL_MS:-60}
+      GUANGYA_DOWNLOAD_TIMEOUT_SECS: ${GUANGYA_DOWNLOAD_TIMEOUT_SECS:-300}
       BIND_ADDR: 0.0.0.0:8080
       EMBY_PROXY_BIND: 0.0.0.0:8099
       RUST_LOG: info,sqlx=warn,hyper=warn,reqwest=warn

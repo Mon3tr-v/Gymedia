@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::bus::publish;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 /// 内存中保留的最近后台操作数量（含运行中与已结束）。
@@ -63,6 +64,7 @@ impl OperationManager {
     }
 
     /// 创建任务；若 `key` 非空且已有同键运行中任务，则直接返回该任务（created=false）。
+    /// 总数达到上限且全部为运行中任务时拒绝新建，避免内存任务表无限增长。
     pub async fn create(
         &self,
         kind: &str,
@@ -70,18 +72,20 @@ impl OperationManager {
         total: i64,
         key: Option<String>,
         meta: Value,
-    ) -> (JobView, bool) {
+    ) -> AppResult<(JobView, bool)> {
         let mut q = self.inner.lock().await;
         if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
             if let Some(existing) = q.iter().find(|j| j.is_running() && j.key == k) {
-                return (existing.clone(), false);
+                return Ok((existing.clone(), false));
             }
         }
         while q.len() >= MAX_JOBS {
             if let Some(pos) = q.iter().rposition(|j| !j.is_running()) {
                 q.remove(pos);
             } else {
-                break;
+                return Err(AppError::conflict(
+                    "后台任务数量已达上限（全部在运行中），请稍后再试",
+                ));
             }
         }
         let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -105,7 +109,7 @@ impl OperationManager {
             key: key.unwrap_or_default(),
         };
         q.push_front(job.clone());
-        (job, true)
+        Ok((job, true))
     }
 
     pub async fn patch<F: FnOnce(&mut JobView)>(&self, id: &str, f: F) -> Option<JobView> {
@@ -162,12 +166,12 @@ pub async fn create_job(
     total: i64,
     key: Option<String>,
     meta: Value,
-) -> (JobView, bool) {
-    let (job, created) = state.ops.create(kind, title, total, key, meta).await;
+) -> AppResult<(JobView, bool)> {
+    let (job, created) = state.ops.create(kind, title, total, key, meta).await?;
     if created {
         emit(state, &job).await;
     }
-    (job, created)
+    Ok((job, created))
 }
 
 /// 更新进度并广播事件。
@@ -211,11 +215,13 @@ mod tests {
         let mgr = OperationManager::new();
         let (a, created) = mgr
             .create("retry_media", "重试：a.mkv".into(), 1, Some("retry:1".into()), json!({"mediaId": 1}))
-            .await;
+            .await
+            .unwrap();
         assert!(created);
         let (b, created2) = mgr
             .create("retry_media", "重试：a.mkv".into(), 1, Some("retry:1".into()), json!({"mediaId": 1}))
-            .await;
+            .await
+            .unwrap();
         assert!(!created2);
         assert_eq!(a.id, b.id);
 
@@ -236,7 +242,8 @@ mod tests {
         // 完成后同键可创建新任务
         let (c, created3) = mgr
             .create("retry_media", "重试：a.mkv".into(), 1, Some("retry:1".into()), Value::Null)
-            .await;
+            .await
+            .unwrap();
         assert!(created3);
         assert_ne!(c.id, a.id);
 
@@ -251,7 +258,8 @@ mod tests {
         for i in 0..(MAX_JOBS + 5) {
             let (j, _) = mgr
                 .create("confirm_work", format!("任务 {i}"), 1, None, Value::Null)
-                .await;
+                .await
+                .unwrap();
             mgr.complete(&j.id, "success", "完成".into(), Value::Null).await;
         }
         let all = mgr.list(false, 100).await;
@@ -259,5 +267,21 @@ mod tests {
         assert_eq!(final_status(2, 0), "success");
         assert_eq!(final_status(0, 1), "failed");
         assert_eq!(final_status(1, 1), "partial");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_when_all_slots_are_running() {
+        let mgr = OperationManager::new();
+        for i in 0..MAX_JOBS {
+            mgr.create("confirm_work", format!("运行中 {i}"), 1, None, Value::Null)
+                .await
+                .unwrap();
+        }
+        let err = mgr
+            .create("confirm_work", "超出上限".into(), 1, None, Value::Null)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("上限"));
+        assert_eq!(mgr.list(false, 100).await.len(), MAX_JOBS);
     }
 }

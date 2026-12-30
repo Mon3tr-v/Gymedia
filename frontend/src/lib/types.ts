@@ -47,9 +47,16 @@ export interface TmdbView {
   };
 }
 
+export interface GuangyaUser {
+  sub?: string;
+  nickname?: string;
+  name?: string;
+  [key: string]: unknown;
+}
+
 export interface GuangyaView {
   loggedIn: boolean;
-  user: Record<string, any> | null;
+  user: GuangyaUser | null;
   expiresAt: number | null;
   loggedInAt?: number | null;
   nickname?: string;
@@ -207,6 +214,13 @@ export interface Candidate {
   score?: number | null;
 }
 
+export interface ParsedName {
+  title?: string;
+  year?: number | null;
+  season?: number | null;
+  episode?: number | null;
+}
+
 export interface MediaFile {
   id: number;
   cloudFileId: string;
@@ -218,8 +232,8 @@ export interface MediaFile {
   status: string;
   failureCode?: string | null;
   failureReason?: string | null;
-  parsed?: any;
-  probe?: any;
+  parsed?: ParsedName | null;
+  probe?: Record<string, unknown> | null;
   candidates?: Candidate[] | null;
   tmdbType?: string | null;
   tmdbId?: number | null;
@@ -245,15 +259,17 @@ export interface ActivityLog {
   level: string;
   category: string;
   message: string;
-  meta?: any;
+  meta?: Record<string, unknown>;
   createdAt: string;
 }
+
+export type JobStatus = "running" | "success" | "failed" | "partial";
 
 export interface Job {
   id: string;
   kind: string;
   title: string;
-  status: "running" | "success" | "failed" | "partial" | string;
+  status: JobStatus;
   total: number;
   processed: number;
   succeeded: number;
@@ -263,6 +279,6 @@ export interface Job {
   createdAt: string;
   startedAt: string;
   finishedAt: string;
-  result?: any;
-  meta?: any;
+  result?: Record<string, any> | null;
+  meta?: Record<string, any> | null;
 }

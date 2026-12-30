@@ -39,7 +39,7 @@ async fn guangya_view(state: &AppState) -> Value {
 }
 
 pub async fn get_settings(State(state): State<AppState>) -> AppResult<Json<Value>> {
-    let s = settings::load_settings(&state.pool, &state.crypto_key).await?;
+    let s = settings::load_settings(&state.pool, &state.crypto_keys).await?;
     let guangya = guangya_view(&state).await;
     Ok(Json(json!({
         "directories": s.directories,
@@ -88,7 +88,7 @@ pub async fn put_tmdb(
     State(state): State<AppState>,
     Json(p): Json<TmdbPayload>,
 ) -> AppResult<Json<Value>> {
-    let mut t = settings::load_tmdb(&state.pool, &state.crypto_key).await?;
+    let mut t = settings::load_tmdb(&state.pool, &state.crypto_keys).await?;
     if let Some(k) = p.api_key.as_deref() {
         let k = k.trim();
         if !k.is_empty() {
@@ -131,12 +131,14 @@ pub async fn put_tmdb(
             },
         };
     }
-    settings::save_tmdb(&state.pool, &state.crypto_key, &t).await?;
+    settings::save_tmdb(&state.pool, &state.crypto_keys, &t).await?;
+    crate::tmdb::clear_cache();
+    super::media::clear_public_image_client_cache();
     Ok(Json(json!({ "tmdb": tmdb_view(&t) })))
 }
 
 pub async fn test_tmdb(State(state): State<AppState>) -> AppResult<Json<Value>> {
-    let t = settings::load_tmdb(&state.pool, &state.crypto_key).await?;
+    let t = settings::load_tmdb(&state.pool, &state.crypto_keys).await?;
     let client = match TmdbClient::new(&t) {
         Ok(c) => c,
         Err(e) => return Ok(Json(json!({ "ok": false, "message": e.to_string() }))),
@@ -145,6 +147,14 @@ pub async fn test_tmdb(State(state): State<AppState>) -> AppResult<Json<Value>> 
         Ok(()) => Ok(Json(json!({ "ok": true, "message": "TMDB 连接成功" }))),
         Err(e) => Ok(Json(json!({ "ok": false, "message": e.to_string() }))),
     }
+}
+
+/// Built-in defaults for settings pages ("恢复默认" buttons), single source of truth on the backend.
+pub async fn settings_defaults() -> Json<Value> {
+    Json(json!({
+        "naming": NamingSettings::default(),
+        "scan": ScanSettings::default(),
+    }))
 }
 
 pub async fn put_scan(
@@ -224,7 +234,7 @@ pub async fn reset_classification(State(state): State<AppState>) -> AppResult<Js
 }
 
 pub async fn naming_tokens() -> Json<Value> {
-    Json(json!({ "tokens": TOKENS }))
+    Json(json!({ "tokens": TOKENS, "defaults": NamingSettings::default() }))
 }
 
 fn sample_ctx() -> NameContext {

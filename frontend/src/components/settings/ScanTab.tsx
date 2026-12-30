@@ -20,24 +20,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-const DEFAULT_SKIP_DIRS = [
-  "CDs",
-  "SPs",
-  "Scans",
-  "Extras",
-  "Bonus",
-  "OST",
-  "Menu",
-  "NCOP",
-  "NCED",
-  "PV",
-  "CM",
-  "Samples",
-  "Fonts",
-  "Subs",
-  "Storyboards",
-];
-
 export function ScanTab({
   settings,
   onSaved,
@@ -53,6 +35,13 @@ export function ScanTab({
   const [timeoutSecs, setTimeoutSecs] = useState(String(s0.probeTimeoutSecs));
   const [refreshHours, setRefreshHours] = useState(String(s0.refreshHours));
   const [saving, setSaving] = useState(false);
+  const [defaults, setDefaults] = useState<ScanSettings | null>(null);
+
+  useEffect(() => {
+    api<{ scan?: ScanSettings }>("/api/settings/defaults")
+      .then((r) => setDefaults(r.scan || null))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     setSkipDirs(s0.skipDirs);
@@ -60,7 +49,6 @@ export function ScanTab({
     setFfprobePath(s0.ffprobePath);
     setTimeoutSecs(String(s0.probeTimeoutSecs));
     setRefreshHours(String(s0.refreshHours));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s0]);
 
   const addTag = () => {
@@ -75,12 +63,16 @@ export function ScanTab({
   };
 
   const resetDefaults = () => {
-    setSkipDirs(DEFAULT_SKIP_DIRS);
+    if (!defaults) {
+      toast.error("默认规则尚未加载，请稍后重试");
+      return;
+    }
+    setSkipDirs(defaults.skipDirs);
     setTagInput("");
-    setMinScore("0.72");
-    setFfprobePath("ffprobe");
-    setTimeoutSecs("90");
-    setRefreshHours("6");
+    setMinScore(String(defaults.minMatchScore));
+    setFfprobePath(defaults.ffprobePath);
+    setTimeoutSecs(String(defaults.probeTimeoutSecs));
+    setRefreshHours(String(defaults.refreshHours));
     toast.success("已恢复默认规则");
   };
 
@@ -187,7 +179,7 @@ export function ScanTab({
               <Target className="h-4 w-4 text-indigo-500" />
               <span className="text-sm font-semibold text-slate-900">匹配与探测</span>
             </div>
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="rounded-2xl border border-white/60 bg-white/40 p-4">
                 <div className="flex items-center gap-2">
                   <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-500">

@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Loading } from "@/components/Loading";
-import { Progress } from "@/components/ui/switch";
+import { Progress } from "@/components/ui/progress";
 
 function statusBadge(status: string) {
   if (status === "running") return <Badge variant="info">进行中</Badge>;
@@ -46,6 +46,10 @@ export default function Scan() {
   }, [load]);
 
   useAppEvents((ev) => {
+    if (ev.type === "resync") {
+      load();
+      return;
+    }
     if (ev.type !== "task") return;
     const t = ev.payload as TaskRow;
     if (!t || !t.id) return;
@@ -119,15 +123,15 @@ export default function Scan() {
 
       {latest && (
         <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0">
-            <div>
-              <CardTitle className="flex items-center gap-2">
+          <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:space-y-0">
+            <div className="min-w-0">
+              <CardTitle className="flex flex-wrap items-center gap-2">
                 <ScanLine className="h-5 w-5 text-indigo-500" /> 任务 #{latest.id}
                 {statusBadge(latest.status)}
               </CardTitle>
-              <CardDescription className="mt-1">{latest.message || "—"}</CardDescription>
+              <CardDescription className="mt-1 break-words">{latest.message || "—"}</CardDescription>
             </div>
-            <div className="text-right text-xs text-slate-400">
+            <div className="shrink-0 text-xs text-slate-400 sm:text-right">
               <div>开始：{formatTime(latest.startedAt)}</div>
               {latest.finishedAt && <div>结束：{formatTime(latest.finishedAt)}</div>}
             </div>

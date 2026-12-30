@@ -38,6 +38,16 @@ pub struct TmdbSyncCtx<'a> {
 }
 
 pub fn compute_stats(items: &[WorkItemRow]) -> WorkStats {
+    stats_with_extra_present(items, &[])
+}
+
+/// 与 `compute_stats` 相同，但把 `present_ids` 中的条目视为已就绪（用于落盘前在内存中预判完整度，
+/// 不必先写库再回滚）。
+pub fn compute_stats_with_present(items: &[WorkItemRow], present_ids: &[i64]) -> WorkStats {
+    stats_with_extra_present(items, present_ids)
+}
+
+fn stats_with_extra_present(items: &[WorkItemRow], present_ids: &[i64]) -> WorkStats {
     let total = items.len() as i64;
     let ignored = items.iter().filter(|i| i.ignored).count() as i64;
     let unreleased = items
@@ -49,7 +59,10 @@ pub fn compute_stats(items: &[WorkItemRow]) -> WorkStats {
         .filter(|i| i.released && !i.ignored)
         .collect();
     let required = required_items.len() as i64;
-    let present = required_items.iter().filter(|i| i.present).count() as i64;
+    let present = required_items
+        .iter()
+        .filter(|i| i.present || present_ids.contains(&i.id))
+        .count() as i64;
     let missing = required - present;
     WorkStats {
         total,
@@ -70,6 +83,7 @@ pub async fn get_work(pool: &PgPool, id: i64) -> AppResult<WorkRow> {
     row.ok_or_else(|| AppError::not_found(format!("作品 {id} 不存在")))
 }
 
+#[allow(dead_code)]
 pub async fn get_work_by_tmdb(pool: &PgPool, kind: &str, tmdb_id: i64) -> AppResult<Option<WorkRow>> {
     let row: Option<WorkRow> =
         sqlx::query_as("SELECT * FROM works WHERE kind = $1 AND tmdb_id = $2")
@@ -88,6 +102,28 @@ pub async fn get_items(pool: &PgPool, work_id: i64) -> AppResult<Vec<WorkItemRow
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// 批量取多个作品的条目（一次查询），避免列表页 N+1。
+pub async fn get_items_for_works(
+    pool: &PgPool,
+    work_ids: &[i64],
+) -> AppResult<HashMap<i64, Vec<WorkItemRow>>> {
+    let mut map: HashMap<i64, Vec<WorkItemRow>> = HashMap::new();
+    if work_ids.is_empty() {
+        return Ok(map);
+    }
+    let rows: Vec<WorkItemRow> = sqlx::query_as(
+        "SELECT * FROM work_items WHERE work_id = ANY($1) \
+         ORDER BY work_id, COALESCE(season_number, 0), COALESCE(episode_number, 0), id",
+    )
+    .bind(work_ids)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        map.entry(row.work_id).or_default().push(row);
+    }
+    Ok(map)
 }
 
 pub async fn evaluate_work(pool: &PgPool, work_id: i64) -> AppResult<WorkStats> {
@@ -115,7 +151,10 @@ async fn delete_cloud_one_tolerant(state: &AppState, file_id: &str) -> AppResult
         Ok(()) => Ok(()),
         Err(e) => {
             let msg = e.to_string();
-            if msg.contains("不存在") || msg.contains("已删除") || msg.contains("code 143") || msg.contains("code 149") {
+            let not_found = crate::guangya::upstream_error_code(&msg)
+                .map(crate::guangya::is_not_found_code)
+                .unwrap_or(false);
+            if not_found || msg.contains("不存在") || msg.contains("已删除") {
                 tracing::info!("delete cloud file {id}: already absent, treat as deleted");
                 Ok(())
             } else {
@@ -123,6 +162,50 @@ async fn delete_cloud_one_tolerant(state: &AppState, file_id: &str) -> AppResult
             }
         }
     }
+}
+
+/// 云盘删除成功后的事务性 DB 清理（带短暂重试）：跨云盘/DB 无法真正原子，
+/// 但可显著降低瞬时 DB 抖动导致“云盘已删、记录仍在”的概率；失败后用户重试删除时云端 143/149 会被视为已清理。
+async fn delete_work_rows_with_retry(
+    state: &AppState,
+    work_id: i64,
+    media_ids: &[i64],
+) -> AppResult<()> {
+    let mut last_err: Option<AppError> = None;
+    for attempt in 0..3u64 {
+        let result = async {
+            let mut tx = state.pool.begin().await?;
+            if !media_ids.is_empty() {
+                sqlx::query("DELETE FROM companion_files WHERE media_file_id = ANY($1)")
+                    .bind(media_ids)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("DELETE FROM media_files WHERE work_id = $1")
+                .bind(work_id)
+                .execute(&mut *tx)
+                .await?;
+            // work_items 与 alerts 对 works 有 ON DELETE CASCADE
+            sqlx::query("DELETE FROM works WHERE id = $1")
+                .bind(work_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok::<(), AppError>(())
+        }
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!("delete work {work_id} DB cleanup attempt {} failed: {e}", attempt + 1);
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AppError::internal("删除作品记录失败")))
 }
 
 /// 删除作品记录；`delete_files=true` 时先去云盘删除作品目录（失败则中止，不删记录），
@@ -169,23 +252,7 @@ pub async fn delete_work(state: &AppState, work_id: i64, delete_files: bool) -> 
         }
     }
 
-    let mut tx = state.pool.begin().await?;
-    if !media_ids.is_empty() {
-        sqlx::query("DELETE FROM companion_files WHERE media_file_id = ANY($1)")
-            .bind(&media_ids)
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query("DELETE FROM media_files WHERE work_id = $1")
-        .bind(work_id)
-        .execute(&mut *tx)
-        .await?;
-    // work_items 与 alerts 对 works 有 ON DELETE CASCADE
-    sqlx::query("DELETE FROM works WHERE id = $1")
-        .bind(work_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    delete_work_rows_with_retry(state, work_id, &media_ids).await?;
 
     let mut strm_sync_started = false;
     if delete_files {
@@ -230,6 +297,41 @@ pub async fn delete_work(state: &AppState, work_id: i64, delete_files: bool) -> 
     }))
 }
 
+/// 删除失败项关联的伴随记录与 media_files 行（事务 + 重试）。
+async fn delete_failed_media_row_with_retry(state: &AppState, media_id: i64) -> AppResult<()> {
+    let mut last_err: Option<AppError> = None;
+    for attempt in 0..3u64 {
+        let result = async {
+            let mut tx = state.pool.begin().await?;
+            sqlx::query("DELETE FROM companion_files WHERE media_file_id = $1")
+                .bind(media_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM media_files WHERE id = $1")
+                .bind(media_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok::<(), AppError>(())
+        }
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    "delete failed media {media_id} DB cleanup attempt {} failed: {e}",
+                    attempt + 1
+                );
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AppError::internal("删除失败项记录失败")))
+}
+
 /// 删除失败项记录（仅 `status = 'failed'`）；`delete_files=true` 时同时删除云盘上的失败文件及关联伴随文件。
 pub async fn delete_failed_media(state: &AppState, media_id: i64, delete_files: bool) -> AppResult<Value> {
     let row = crate::pipeline::get_media(state, media_id).await?;
@@ -254,10 +356,7 @@ pub async fn delete_failed_media(state: &AppState, media_id: i64, delete_files: 
             cloud_targets += 1;
         }
     }
-    sqlx::query("DELETE FROM media_files WHERE id = $1")
-        .bind(media_id)
-        .execute(&state.pool)
-        .await?;
+    delete_failed_media_row_with_retry(state, media_id).await?;
     if let Some(wid) = row.work_id {
         let _ = sync_work_location(state, wid).await;
     }
@@ -461,19 +560,45 @@ pub async fn sync_work_location(state: &AppState, work_id: i64) -> AppResult<Wor
         .await
         .map_err(|e| AppError::upstream(format!("创建作品目录失败: {e}")))?
     };
-    let updated: WorkRow = sqlx::query_as(
-        "UPDATE works SET status = $1, folder_id = $2, updated_at = now() WHERE id = $3 RETURNING *",
-    )
-    .bind(desired_status)
-    .bind(&new_folder_id)
-    .bind(work_id)
-    .fetch_one(&state.pool)
-    .await?;
-    sqlx::query("UPDATE media_files SET status = $1, updated_at = now() WHERE work_id = $2")
+    let db_result: AppResult<WorkRow> = async {
+        let mut tx = state.pool.begin().await?;
+        let updated: WorkRow = sqlx::query_as(
+            "UPDATE works SET status = $1, folder_id = $2, updated_at = now() WHERE id = $3 RETURNING *",
+        )
         .bind(desired_status)
+        .bind(&new_folder_id)
         .bind(work_id)
-        .execute(&state.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        sqlx::query("UPDATE media_files SET status = $1, updated_at = now() WHERE work_id = $2")
+            .bind(desired_status)
+            .bind(work_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+    .await;
+    let updated = match db_result {
+        Ok(w) => w,
+        Err(e) => {
+            // DB 事务失败：尽力把已移动的云盘作品目录移回原父目录，保持云端与 DB 一致。
+            if let Some(pid) = old_parent.as_deref() {
+                if mover::move_folder_merge(
+                    &state.guangya,
+                    &new_folder_id,
+                    &work.folder_name,
+                    pid,
+                )
+                .await
+                .is_ok()
+                {
+                    state.dir_cache.clear();
+                }
+            }
+            return Err(e);
+        }
+    };
     if let Some(pid) = old_parent.as_deref() {
         let _ = cleanup_old_parent_upward(state, pid).await;
     }
@@ -539,17 +664,38 @@ async fn confirm_work_inner(
         .await
         .map_err(|e| AppError::upstream(format!("移入媒体库失败: {e}")))?;
     state.dir_cache.clear();
-    let updated: WorkRow = sqlx::query_as(
-        "UPDATE works SET status = 'library', folder_id = $1, updated_at = now() WHERE id = $2 RETURNING *",
-    )
-    .bind(&new_id)
-    .bind(work_id)
-    .fetch_one(&state.pool)
-    .await?;
-    sqlx::query("UPDATE media_files SET status = 'library', updated_at = now() WHERE work_id = $1")
+    let db_result: AppResult<WorkRow> = async {
+        let mut tx = state.pool.begin().await?;
+        let updated: WorkRow = sqlx::query_as(
+            "UPDATE works SET status = 'library', folder_id = $1, updated_at = now() WHERE id = $2 RETURNING *",
+        )
+        .bind(&new_id)
         .bind(work_id)
-        .execute(&state.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        sqlx::query("UPDATE media_files SET status = 'library', updated_at = now() WHERE work_id = $1")
+            .bind(work_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+    .await;
+    let updated = match db_result {
+        Ok(w) => w,
+        Err(e) => {
+            // DB 事务失败：尽力把已移入媒体库的云盘作品目录移回中转站原父目录。
+            if let Some(pid) = old_parent.as_deref() {
+                if mover::move_folder_merge(&state.guangya, &new_id, &work.folder_name, pid)
+                    .await
+                    .is_ok()
+                {
+                    state.dir_cache.clear();
+                }
+            }
+            return Err(e);
+        }
+    };
     if let Some(pid) = old_parent.as_deref() {
         let _ = cleanup_old_parent_upward(state, pid).await;
     }
@@ -824,6 +970,8 @@ async fn sync_tv_items_from_group(
     let existing = get_items(&state.pool, work_id).await?;
     let wanted = build_group_items(group);
     let mut matched: HashSet<i64> = HashSet::new();
+    // 所有条目写入（更新/新增/清理）放在同一事务内，避免中途失败留下半同步条目。
+    let mut tx = state.pool.begin().await?;
     for ge in &wanted {
         let air = ge.air_date;
         let released_now = released_on(air, tctx.today);
@@ -851,7 +999,7 @@ async fn sync_tv_items_from_group(
                 .bind(air)
                 .bind(released)
                 .bind(item.id)
-                .execute(&state.pool)
+                .execute(&mut *tx)
                 .await?;
             }
             if newly {
@@ -869,7 +1017,7 @@ async fn sync_tv_items_from_group(
             .bind(&title)
             .bind(air)
             .bind(released_now)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
             summary.new_items.push(label);
         }
@@ -888,11 +1036,12 @@ async fn sync_tv_items_from_group(
             } else {
                 sqlx::query("DELETE FROM work_items WHERE id = $1")
                     .bind(item.id)
-                    .execute(&state.pool)
+                    .execute(&mut *tx)
                     .await?;
             }
         }
     }
+    tx.commit().await?;
     Ok(summary)
 }
 
@@ -904,6 +1053,8 @@ async fn sync_tv_items_standard(
 ) -> AppResult<SyncSummary> {
     let mut summary = SyncSummary::default();
     let existing = get_items(&state.pool, work_id).await?;
+    // 先完成 TMDB 网络请求（不持有数据库事务），再一次性事务写入条目。
+    let mut episodes: Vec<(i32, i64, i32, String, Option<NaiveDate>, bool)> = Vec::new();
     for season in &tv.seasons {
         let sn = season.season_number;
         let sd = match tctx.tmdb.season_detail(tv.id, sn).await {
@@ -921,52 +1072,57 @@ async fn sync_tv_items_standard(
             } else {
                 ep.name.trim().to_string()
             };
-            let label = format!("S{sn:02}E{:02} {}", ep.episode_number, title);
-            if let Some(item) = existing.iter().find(|i| {
-                i.kind == "episode"
-                    && i.season_number == Some(sn)
-                    && i.episode_number == Some(ep.episode_number)
-            }) {
-                let newly = !item.released && released_now;
-                let released = if air.is_none() { false } else { item.released || released_now };
-                if newly
-                    || item.tmdb_id != Some(ep.id)
-                    || item.title != title
-                    || item.air_date != air
-                    || item.released != released
-                {
-                    sqlx::query(
-                        "UPDATE work_items SET tmdb_id = $1, title = $2, air_date = $3, released = $4, updated_at = now() WHERE id = $5",
-                    )
-                    .bind(ep.id)
-                    .bind(&title)
-                    .bind(air)
-                    .bind(released)
-                    .bind(item.id)
-                    .execute(&state.pool)
-                    .await?;
-                }
-                if newly {
-                    summary.newly_released.push(label);
-                }
-            } else {
-                sqlx::query(
-                    "INSERT INTO work_items (work_id, kind, tmdb_id, season_number, episode_number, title, air_date, released) \
-                     VALUES ($1, 'episode', $2, $3, $4, $5, $6, $7)",
-                )
-                .bind(work_id)
-                .bind(ep.id)
-                .bind(sn)
-                .bind(ep.episode_number)
-                .bind(&title)
-                .bind(air)
-                .bind(released_now)
-                .execute(&state.pool)
-                .await?;
-                summary.new_items.push(label);
-            }
+            episodes.push((sn, ep.id, ep.episode_number, title, air, released_now));
         }
     }
+    let mut tx = state.pool.begin().await?;
+    for (sn, ep_id, ep_num, title, air, released_now) in &episodes {
+        let label = format!("S{sn:02}E{ep_num:02} {title}");
+        if let Some(item) = existing.iter().find(|i| {
+            i.kind == "episode"
+                && i.season_number == Some(*sn)
+                && i.episode_number == Some(*ep_num)
+        }) {
+            let newly = !item.released && *released_now;
+            let released = if air.is_none() { false } else { item.released || *released_now };
+            if newly
+                || item.tmdb_id != Some(*ep_id)
+                || item.title != *title
+                || item.air_date != *air
+                || item.released != released
+            {
+                sqlx::query(
+                    "UPDATE work_items SET tmdb_id = $1, title = $2, air_date = $3, released = $4, updated_at = now() WHERE id = $5",
+                )
+                .bind(*ep_id)
+                .bind(title)
+                .bind(*air)
+                .bind(released)
+                .bind(item.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if newly {
+                summary.newly_released.push(label);
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO work_items (work_id, kind, tmdb_id, season_number, episode_number, title, air_date, released) \
+                 VALUES ($1, 'episode', $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(work_id)
+            .bind(*ep_id)
+            .bind(*sn)
+            .bind(*ep_num)
+            .bind(title)
+            .bind(*air)
+            .bind(*released_now)
+            .execute(&mut *tx)
+            .await?;
+            summary.new_items.push(label);
+        }
+    }
+    tx.commit().await?;
     Ok(summary)
 }
 
@@ -980,6 +1136,8 @@ pub async fn sync_collection_items(
     let mut summary = SyncSummary::default();
     let coll = tctx.tmdb.collection_detail(collection_id).await?;
     let existing = get_items(&state.pool, work_id).await?;
+    // 先完成 TMDB 详情请求（不持有数据库事务），再一次性事务写入条目。
+    let mut plan: Vec<(i64, String, Option<NaiveDate>, bool)> = Vec::new();
     for part in &coll.parts {
         let existing_item = existing
             .iter()
@@ -988,34 +1146,18 @@ pub async fn sync_collection_items(
             None => true,
             Some(it) => !it.released,
         };
-        let (rel_date, title, orig) = if let Some(d) = known_current.filter(|d| d.id == part.id) {
-            (
-                d.regional_release_date(tctx.region),
-                d.title.clone(),
-                d.original_title.clone(),
-            )
+        let (rel_date, title) = if let Some(d) = known_current.filter(|d| d.id == part.id) {
+            (d.regional_release_date(tctx.region), d.title.clone())
         } else if need_detail {
             match tctx.tmdb.movie_detail(part.id).await {
-                Ok(d) => (
-                    d.regional_release_date(tctx.region),
-                    d.title.clone(),
-                    d.original_title.clone(),
-                ),
+                Ok(d) => (d.regional_release_date(tctx.region), d.title.clone()),
                 Err(e) => {
                     tracing::warn!("collection part detail {} failed: {e}", part.id);
-                    (
-                        tmdb::parse_date(&part.release_date),
-                        part.title.clone(),
-                        part.original_title.clone(),
-                    )
+                    (tmdb::parse_date(&part.release_date), part.title.clone())
                 }
             }
         } else {
-            (
-                tmdb::parse_date(&part.release_date),
-                part.title.clone(),
-                part.original_title.clone(),
-            )
+            (tmdb::parse_date(&part.release_date), part.title.clone())
         };
         let released_now = released_on(rel_date, tctx.today);
         let final_title = if title.trim().is_empty() {
@@ -1023,7 +1165,13 @@ pub async fn sync_collection_items(
         } else {
             title
         };
-        let _ = orig;
+        plan.push((part.id, final_title, rel_date, released_now));
+    }
+    let mut tx = state.pool.begin().await?;
+    for (part_id, final_title, rel_date, released_now) in &plan {
+        let existing_item = existing
+            .iter()
+            .find(|i| i.kind == "movie" && i.tmdb_id == Some(*part_id));
         let label = format!(
             "{} ({})",
             final_title,
@@ -1032,17 +1180,17 @@ pub async fn sync_collection_items(
                 .unwrap_or_else(|| "未知年份".into())
         );
         if let Some(item) = existing_item {
-            let newly = !item.released && released_now;
-            let released = if rel_date.is_none() { false } else { item.released || released_now };
-            if newly || item.title != final_title || item.air_date != rel_date || item.released != released {
+            let newly = !item.released && *released_now;
+            let released = if rel_date.is_none() { false } else { item.released || *released_now };
+            if newly || item.title != *final_title || item.air_date != *rel_date || item.released != released {
                 sqlx::query(
                     "UPDATE work_items SET title = $1, air_date = $2, released = $3, updated_at = now() WHERE id = $4",
                 )
-                .bind(&final_title)
-                .bind(rel_date)
+                .bind(final_title)
+                .bind(*rel_date)
                 .bind(released)
                 .bind(item.id)
-                .execute(&state.pool)
+                .execute(&mut *tx)
                 .await?;
             }
             if newly {
@@ -1053,27 +1201,29 @@ pub async fn sync_collection_items(
                 "INSERT INTO work_items (work_id, kind, tmdb_id, title, air_date, released) VALUES ($1, 'movie', $2, $3, $4, $5)",
             )
             .bind(work_id)
-            .bind(part.id)
-            .bind(&final_title)
-            .bind(rel_date)
-            .bind(released_now)
-            .execute(&state.pool)
+            .bind(*part_id)
+            .bind(final_title)
+            .bind(*rel_date)
+            .bind(*released_now)
+            .execute(&mut *tx)
             .await?;
             summary.new_items.push(label);
         }
     }
+    tx.commit().await?;
     Ok(summary)
+}
+
+/// 构造批量刷新用的 TMDB 上下文（设置与 HTTP Client 由调用方一次性加载/创建并复用）。
+pub async fn load_tmdb_sync_settings(state: &AppState) -> AppResult<settings::Settings> {
+    settings::load_settings(&state.pool, &state.crypto_keys).await
 }
 
 /// Refresh one work from TMDB: adds new episodes/movies, flips unreleased→released items,
 /// creates alerts and syncs the folder location.
+#[allow(dead_code)]
 pub async fn refresh_work(state: &AppState, work_id: i64) -> AppResult<SyncSummary> {
-    let work = get_work(&state.pool, work_id).await?;
-    let mut summary = SyncSummary::default();
-    if work.status == "library" {
-        return Ok(summary);
-    }
-    let st = settings::load_settings(&state.pool, &state.crypto_key).await?;
+    let st = settings::load_settings(&state.pool, &state.crypto_keys).await?;
     let tmdb = TmdbClient::new(&st.tmdb)?;
     let today = Utc::now().date_naive();
     let tctx = TmdbSyncCtx {
@@ -1081,9 +1231,23 @@ pub async fn refresh_work(state: &AppState, work_id: i64) -> AppResult<SyncSumma
         region: &st.tmdb.region,
         today,
     };
+    refresh_work_with_ctx(state, work_id, &tctx).await
+}
+
+/// 与 `refresh_work` 相同，但复用调用方预先构建的 TmdbClient/设置上下文（避免每个作品重建 client）。
+pub async fn refresh_work_with_ctx(
+    state: &AppState,
+    work_id: i64,
+    tctx: &TmdbSyncCtx<'_>,
+) -> AppResult<SyncSummary> {
+    let work = get_work(&state.pool, work_id).await?;
+    let mut summary = SyncSummary::default();
+    if work.status == "library" {
+        return Ok(summary);
+    }
     match work.kind.as_str() {
         "tv" => {
-            let detail = tmdb.tv_detail(work.tmdb_id).await?;
+            let detail = tctx.tmdb.tv_detail(work.tmdb_id).await?;
             let year = tmdb::parse_date(&detail.first_air_date).map(|d| d.year());
             sqlx::query(
                 "UPDATE works SET title = $1, original_title = $2, year = COALESCE($3, year), poster_path = COALESCE($4, poster_path), overview = $5, updated_at = now() WHERE id = $6",
@@ -1096,10 +1260,10 @@ pub async fn refresh_work(state: &AppState, work_id: i64) -> AppResult<SyncSumma
             .bind(work_id)
             .execute(&state.pool)
             .await?;
-            summary = sync_tv_items(state, &tctx, work_id, &detail).await?;
+            summary = sync_tv_items(state, tctx, work_id, &detail).await?;
         }
         "collection" => {
-            let coll = tmdb.collection_detail(work.tmdb_id).await?;
+            let coll = tctx.tmdb.collection_detail(work.tmdb_id).await?;
             sqlx::query(
                 "UPDATE works SET title = $1, poster_path = COALESCE($2, poster_path), updated_at = now() WHERE id = $3",
             )
@@ -1108,12 +1272,12 @@ pub async fn refresh_work(state: &AppState, work_id: i64) -> AppResult<SyncSumma
             .bind(work_id)
             .execute(&state.pool)
             .await?;
-            summary = sync_collection_items(state, &tctx, work_id, coll.id, None).await?;
+            summary = sync_collection_items(state, tctx, work_id, coll.id, None).await?;
         }
         "movie" => {
-            let d = tmdb.movie_detail(work.tmdb_id).await?;
+            let d = tctx.tmdb.movie_detail(work.tmdb_id).await?;
             let rel_date = d.regional_release_date(tctx.region);
-            let released_now = released_on(rel_date, today);
+            let released_now = released_on(rel_date, tctx.today);
             let items = get_items(&state.pool, work_id).await?;
             if let Some(item) = items.first() {
                 if released_now && !item.released {
@@ -1172,9 +1336,24 @@ pub async fn refresh_all_incomplete(state: &AppState) -> AppResult<(usize, usize
     let rows: Vec<(i64,)> = sqlx::query_as("SELECT id FROM works WHERE status <> 'library' ORDER BY id")
         .fetch_all(&state.pool)
         .await?;
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    // 设置与 TmdbClient 只加载/创建一次，供本轮全部作品复用。
+    let st = load_tmdb_sync_settings(state).await?;
+    let tmdb = TmdbClient::new(&st.tmdb)?;
+    let today = Utc::now().date_naive();
+    let tctx = TmdbSyncCtx {
+        tmdb: &tmdb,
+        region: &st.tmdb.region,
+        today,
+    };
     let mut changed = 0usize;
     for (id,) in &rows {
-        match refresh_work(state, *id).await {
+        let gate = state.cloud_write_gate.clone().acquire_owned().await.ok();
+        let result = refresh_work_with_ctx(state, *id, &tctx).await;
+        drop(gate);
+        match result {
             Ok(s) => {
                 if !s.new_items.is_empty() || !s.newly_released.is_empty() {
                     changed += 1;
@@ -1187,6 +1366,7 @@ pub async fn refresh_all_incomplete(state: &AppState) -> AppResult<(usize, usize
 }
 
 /// Sets work status back to incomplete when a newly added missing item shows up.
+#[allow(dead_code)]
 pub async fn clear_attention(state: &AppState, work_id: i64) -> AppResult<()> {
     sqlx::query("UPDATE works SET needs_attention = false, attention_note = NULL, updated_at = now() WHERE id = $1")
         .bind(work_id)

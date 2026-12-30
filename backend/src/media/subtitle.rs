@@ -260,21 +260,40 @@ pub fn classify_companion(file_name: &str, video_stem: &str) -> Option<Companion
             lang_tags: None,
         });
     }
-    if f_lower.len() > v_lower.len() && f_lower.starts_with(&v_lower) {
-        let rest_orig = &fstem[v_lower.len()..];
-        let first = rest_orig.chars().next()?;
-        if matches!(first, '.' | '_' | '-' | ' ') {
-            let tail = rest_orig.trim_start_matches(['.', '_', '-', ' ']);
-            let lang = if matches!(role, CompanionRole::Font) {
-                None
-            } else {
-                normalize_language_suffix(tail)
-            };
-            return Some(CompanionInfo {
-                role,
-                lang_tags: lang,
-            });
+    if !f_lower.starts_with(&v_lower) {
+        return None;
+    }
+    // 不能在原串上直接用 `v_lower.len()` 切片：`to_lowercase()` 可能改变字节长度
+    // （如 İ 2→3 字节、U+212A Kelvin 3→1 字节），会落到非字符边界导致 panic。
+    // 这里按原始字符边界逐步累加小写结果，找到前缀结束位置后再切片。
+    let mut lowered = String::new();
+    let mut rest_start = None;
+    for (idx, ch) in fstem.char_indices() {
+        if lowered == v_lower {
+            rest_start = Some(idx);
+            break;
         }
+        lowered.extend(ch.to_lowercase());
+        if !v_lower.starts_with(&lowered) {
+            return None;
+        }
+    }
+    if rest_start.is_none() && lowered == v_lower {
+        rest_start = Some(fstem.len());
+    }
+    let rest_orig = &fstem[rest_start?..];
+    let first = rest_orig.chars().next()?;
+    if matches!(first, '.' | '_' | '-' | ' ') {
+        let tail = rest_orig.trim_start_matches(['.', '_', '-', ' ']);
+        let lang = if matches!(role, CompanionRole::Font) {
+            None
+        } else {
+            normalize_language_suffix(tail)
+        };
+        return Some(CompanionInfo {
+            role,
+            lang_tags: lang,
+        });
     }
     None
 }
@@ -317,5 +336,21 @@ mod tests {
         assert_eq!(c2.lang_tags, None);
         assert!(classify_companion("Other.chs.ass", "Movie.2020.1080p").is_none());
         assert!(classify_companion("Movie.2020.1080p.nfo", "Movie.2020.1080p").is_none());
+    }
+
+    #[test]
+    fn companion_classify_handles_unicode_case_mapping_byte_length_changes() {
+        // U+212A KELVIN SIGN 小写后是 1 字节 k（3→1 字节）；旧实现会在 1 字节处切开原串导致 panic。
+        let c = classify_companion("k.chs.ass", "\u{212A}").unwrap();
+        assert_eq!(c.role, CompanionRole::Subtitle);
+        assert_eq!(c.lang_tags.as_deref(), Some("chs"));
+
+        // U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE 小写后长度变化（2→3 字节）。
+        let c = classify_companion("\u{0130}.chs.ass", "\u{0130}").unwrap();
+        assert_eq!(c.lang_tags.as_deref(), Some("chs"));
+
+        // 无法在字符边界对齐的前缀匹配应安全返回 None，而不是 panic。
+        assert!(classify_companion("i.chs.ass", "\u{0130}").is_none());
+        assert!(classify_companion("ab.chs.ass", "a").is_none());
     }
 }

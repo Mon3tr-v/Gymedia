@@ -4,7 +4,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::settings::{self, StrmSettings, StrmSource};
 use crate::state::AppState;
 use crate::{crypto::mask_secret, strm};
@@ -58,7 +58,7 @@ pub async fn put_strm(
     State(state): State<AppState>,
     Json(payload): Json<StrmPayload>,
 ) -> AppResult<Json<Value>> {
-    let existing = settings::load_strm(&state.pool, &state.crypto_key).await?;
+    let existing = settings::load_strm(&state.pool, &state.crypto_keys).await?;
     let api_key = match payload.emby_api_key {
         Some(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => existing.emby_api_key.clone(),
@@ -81,13 +81,17 @@ pub async fn put_strm(
         emby_api_key: api_key,
     };
     let normalized = settings::normalize_strm_settings(&candidate)?;
-    settings::save_strm(&state.pool, &state.crypto_key, &normalized).await?;
+    settings::save_strm(&state.pool, &state.crypto_keys, &normalized).await?;
     Ok(Json(json!({ "strm": strm_view(&normalized) })))
 }
 
-pub async fn strm_sync(State(state): State<AppState>) -> Json<Value> {
+pub async fn strm_sync(State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let cfg = settings::load_strm(&state.pool, &state.crypto_keys).await?;
+    if !cfg.sources.is_empty() && cfg.base_url.trim().is_empty() {
+        return Err(AppError::bad("请先填写外部访问地址再同步 STRM"));
+    }
     let started = strm::spawn_sync(state.clone());
-    Json(json!({ "started": started }))
+    Ok(Json(json!({ "started": started })))
 }
 
 pub async fn strm_status(State(state): State<AppState>) -> Json<Value> {
@@ -97,13 +101,15 @@ pub async fn strm_status(State(state): State<AppState>) -> Json<Value> {
 #[derive(Debug, Deserialize)]
 pub struct PlayQuery {
     pub sig: Option<String>,
+    pub exp: Option<String>,
 }
 
-/// Public playback gateway: verifies HMAC and answers 302 with a fresh Guangya signed CDN URL.
+/// Public playback gateway: verifies HMAC + expiry and answers 302 with a fresh Guangya signed CDN URL.
 pub async fn playgy(
     State(state): State<AppState>,
     Path((file_id, size, _filename)): Path<(String, i64, String)>,
     Query(q): Query<PlayQuery>,
 ) -> Response {
-    strm::playgy_response(&state, &file_id, size, q.sig.as_deref().unwrap_or("")).await
+    let exp = q.exp.as_deref().and_then(|v| v.trim().parse::<i64>().ok());
+    strm::playgy_response(&state, &file_id, size, q.sig.as_deref().unwrap_or(""), exp).await
 }

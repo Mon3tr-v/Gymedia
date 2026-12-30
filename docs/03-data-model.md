@@ -1,6 +1,6 @@
 # 数据模型
 
-数据库：PostgreSQL 18，迁移文件 `backend/migrations/0001_init.sql`（基础表）、`0002_original_name.sql`（`media_files.original_name` 及历史数据回填）、`0003_classification.sql`（`works.category`）、`0004_strm.sql`（`strm_files` STRM 索引表）、`0005_miaochuan.sql`（`miaochuan_jobs` / `miaochuan_items` / `miaochuan_dirs` JSON 秒传任务表）、`0006_miaochuan_scale.sql`（待处理/问题项部分索引）、`0007_miaochuan_native.sql`（`miaochuan_items.gcid/source_file_id/source_parent_id`）、`0008_strm_embed_fonts.sql`（`strm_files.processed`），服务启动时自动执行。
+数据库：PostgreSQL 18，迁移文件 `backend/migrations/0001_init.sql`（基础表）、`0002_original_name.sql`（`media_files.original_name` 及历史数据回填）、`0003_classification.sql`（`works.category`）、`0004_strm.sql`（`strm_files` STRM 索引表）、`0005_miaochuan.sql`（`miaochuan_jobs` / `miaochuan_items` / `miaochuan_dirs` JSON 秒传任务表）、`0006_miaochuan_scale.sql`（待处理/问题项部分索引）、`0007_miaochuan_native.sql`（`miaochuan_items.gcid/source_file_id/source_parent_id`）、`0008_strm_embed_fonts.sql`（`strm_files.processed`）、`0009_scan_unique_running.sql`（同一时刻仅允许一个 running 扫描任务的部分唯一索引）、`0010_admin_token_version.sql`（管理员 `token_version`，用于注销/改密后撤销旧 JWT），服务启动时自动执行。
 
 ## 1. 表结构
 
@@ -10,6 +10,7 @@
 | id | BIGSERIAL PK | |
 | username | TEXT UNIQUE | 管理员用户名 |
 | password_hash | TEXT | Argon2 哈希 |
+| token_version | INTEGER NOT NULL DEFAULT 0 | 管理员 JWT 版本；修改密码或注销时 +1，旧 token 立即失效 |
 | created_at | TIMESTAMPTZ | |
 
 ### settings
@@ -17,14 +18,14 @@
 
 | key | JSON 结构 | 说明 |
 |---|---|---|
-| `tmdb` | `TmdbSettings`（`apiKey` 与 `proxy.password` 为 `enc:v1:` 密文） | TMDB Key、语言、地区、代理 |
+| `tmdb` | `TmdbSettings`（`apiKey` 与 `proxy.password` 为 `enc:v2:` 密文；旧 `enc:v1:` 启动时自动迁移） | TMDB Key、语言、地区、代理 |
 | `scan` | `ScanSettings` | 跳过目录、最低匹配度、ffprobe 路径、探测超时、刷新小时数 |
 | `directories` | `Directories` | `root/inbox/staging/incomplete/failed/library`，每项 `{id,name,path}` |
 | `naming` | `NamingSettings` | 7 个命名模板（camelCase 键） |
 | `classification` | `ClassificationSettings`（`{movie:[CategoryRule], tv:[CategoryRule]}`） | 电影/剧集分类规则（有序）；缺省即内置默认规则。`CategoryRule = {name, genreIds, originalLanguage, productionCountries, originCountry, keywords}`，空条件字符串表示不限制，全为空即兜底 |
-| `strm` | `StrmSettings`（`embyApiKey` 为 `enc:v1:` 密文） | STRM 配置：`dataDir`（默认 `/data`，输出到 `<dataDir>/strm`）、`baseUrl`（外部访问地址）、`sources:[{id,name,path}]`（云盘源目录）、`syncSubtitles`（固定 true）、`syncFonts/syncAudio/syncExtras`、`embedAssFonts`（ASS 字幕内嵌字体，默认 false）、`localFontDir`（本地字体目录，容器内绝对路径，默认 `/fonts`，留空不启用）、`embyUrl`、`embyDataDir`、`embyApiKey` |
+| `strm` | `StrmSettings`（`embyApiKey` 为 `enc:v2:` 密文；旧 `enc:v1:` 启动时自动迁移） | STRM 配置：`dataDir`（默认 `/data`，输出到 `<dataDir>/strm`）、`baseUrl`（外部访问地址）、`sources:[{id,name,path}]`（云盘源目录）、`syncSubtitles`（固定 true）、`syncFonts/syncAudio/syncExtras`、`embedAssFonts`（ASS 字幕内嵌字体，默认 false）、`localFontDir`（本地字体目录，容器内绝对路径，默认 `/fonts`，留空不启用）、`embyUrl`、`embyDataDir`、`embyApiKey`（旧版兼容字段，反代直链校验收敛为客户端自带 Emby Token 后不再参与鉴权，可留空） |
 | `strm_status` | `{ok, finishedAt, message, stats}` | 最近一次 STRM 同步结果（进行中状态由进程内原子标记提供） |
-| `guangya_session` | `GuangyaSession`（tokens 为密文） | 光鸭登录会话、用户信息、过期时间 |
+| `guangya_session` | `GuangyaSession`（tokens 为 `enc:v2:` 密文；旧 `enc:v1:` 启动时自动迁移） | 光鸭登录会话、用户信息、过期时间 |
 | `device_id` | `"<32位hex>"` | 光鸭设备 ID |
 
 ### strm_files（STRM 与伴随文件索引）
@@ -118,6 +119,9 @@
 media_files.status: pending → probing → (failed) | incomplete | staged → library
 works.status:       incomplete ⇄ staged → library（library 不再回退）
 ```
+
+- 重启恢复：`tasks` 中残留 `running` 的扫描任务记为 `failed`；`media_files` 中残留 `pending/probing` 的文件会解除 `work_items.present/media_file_id` 引用并标记为 `failed/error`（原因“服务重启，任务中断，请重试或重新匹配”），对应的零文件非 `library` 空作品被清理。
+- 事务与并发：云盘写操作（扫描、重匹配/重试、确认入库、删除、忽略、检查更新）由进程级 `cloud_write_gate`（Semaphore 1）串行；落盘/确认/状态同步/条目同步的关键 DB 写入在事务内提交。`tasks` 有部分唯一索引 `tasks_one_running_scan_uniq` 保证同一时刻最多一个 running 扫描任务；`settings` 中已存在但无法解析的 JSON 返回错误而非静默回退默认值。
 
 ## 3. 设置默认值
 

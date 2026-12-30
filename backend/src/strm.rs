@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -19,11 +21,17 @@ use crate::media::{is_sample_name, is_video_ext, subtitle};
 use crate::settings::{self, StrmSettings, StrmSource};
 use crate::state::AppState;
 
-const SUB_EXTS: &[&str] = &["ass", "ssa", "srt", "sup", "sub", "idx", "vtt"];
-const AUDIO_EXTS: &[&str] = &["mka", "flac", "opus", "aac", "ac3", "eac3", "dts", "thd", "m4a", "mp3", "wav"];
-const FONT_EXTS: &[&str] = &["ttf", "otf", "ttc", "woff", "woff2"];
 const EXTRA_EXTS: &[&str] = &["nfo", "jpg", "jpeg", "png", "webp", "bmp"];
 const MAX_ERRORS: usize = 30;
+
+/// 默认 `/playgy` 签名链接有效期：30 天（可用 `PLAYGY_URL_TTL_SECS` 覆盖）。
+pub const DEFAULT_PLAY_URL_TTL_SECS: i64 = 30 * 24 * 3600;
+const MIN_PLAY_URL_TTL_SECS: i64 = 60;
+const MAX_PLAY_URL_TTL_SECS: i64 = 366 * 24 * 3600;
+
+/// `/playgy` 速率限制：默认 5 req/s 持续速率、20 次突发（进程级，覆盖主站与 Emby 反代两个网关）。
+const PLAY_RATE_PER_SEC: f64 = 5.0;
+const PLAY_RATE_BURST: f64 = 20.0;
 
 // ---------- /playgy signing ----------
 
@@ -53,17 +61,10 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn play_key(crypto_key: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(crypto_key);
-    h.update(b"gymedia-strm-play-v1");
-    h.finalize().into()
-}
-
-pub fn sign_play(crypto_key: &[u8; 32], file_id: &str, size: i64) -> String {
-    let key = play_key(crypto_key);
-    let msg = format!("{file_id}\n{size}");
-    hex::encode(hmac_sha256(&key, msg.as_bytes()))
+/// `/playgy` 签名覆盖 `file_id + size + exp`（过期时间 Unix 秒），避免泄露 URL 被永久换链。
+pub fn sign_play(play_key: &[u8; 32], file_id: &str, size: i64, exp: i64) -> String {
+    let msg = format!("{file_id}\n{size}\n{exp}");
+    hex::encode(hmac_sha256(play_key, msg.as_bytes()))
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -78,18 +79,107 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub fn verify_play(crypto_key: &[u8; 32], file_id: &str, size: i64, sig: &str) -> bool {
-    let expect = sign_play(crypto_key, file_id, size);
+pub fn verify_play(play_key: &[u8; 32], file_id: &str, size: i64, exp: i64, sig: &str) -> bool {
+    let expect = sign_play(play_key, file_id, size, exp);
     constant_time_eq(&expect, &sig.trim().to_lowercase())
 }
 
-pub fn play_url(base_url: &str, crypto_key: &[u8; 32], file_id: &str, size: i64, filename: &str) -> String {
+/// 校验签名并检查过期时间（`exp <= now` 视为已过期）。
+pub fn verify_play_at(
+    play_key: &[u8; 32],
+    file_id: &str,
+    size: i64,
+    exp: i64,
+    sig: &str,
+    now: i64,
+) -> bool {
+    exp > now && verify_play(play_key, file_id, size, exp, sig)
+}
+
+/// 当前 `/playgy` 链接有效期（秒）；`PLAYGY_URL_TTL_SECS` 可覆盖，范围 60 秒 ~ 366 天。
+pub fn play_url_ttl_secs() -> i64 {
+    std::env::var("PLAYGY_URL_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(MIN_PLAY_URL_TTL_SECS, MAX_PLAY_URL_TTL_SECS))
+        .unwrap_or(DEFAULT_PLAY_URL_TTL_SECS)
+}
+
+/// 新生成 `.strm` 链接时使用的过期时间戳（Unix 秒）。
+pub fn current_play_exp() -> i64 {
+    Utc::now().timestamp().saturating_add(play_url_ttl_secs())
+}
+
+pub fn play_url(
+    base_url: &str,
+    play_key: &[u8; 32],
+    file_id: &str,
+    size: i64,
+    filename: &str,
+    exp: i64,
+) -> String {
     let base = base_url.trim().trim_end_matches('/');
-    let sig = sign_play(crypto_key, file_id, size);
+    let sig = sign_play(play_key, file_id, size, exp);
     format!(
-        "{base}/playgy/{file_id}/{size}/{}?sig={sig}",
+        "{base}/playgy/{file_id}/{size}/{}?exp={exp}&sig={sig}",
         urlencoding::encode(filename)
     )
+}
+
+/// `/playgy` 进程级令牌桶限速器（签名有效后才消耗令牌，避免无效请求耗尽配额）。
+pub struct PlayRateLimiter {
+    rate_per_sec: f64,
+    burst: f64,
+    state: tokio::sync::Mutex<PlayRateState>,
+}
+
+struct PlayRateState {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Default for PlayRateLimiter {
+    fn default() -> Self {
+        Self::with_limits(PLAY_RATE_PER_SEC, PLAY_RATE_BURST)
+    }
+}
+
+impl PlayRateLimiter {
+    pub fn with_limits(rate_per_sec: f64, burst: f64) -> Self {
+        let rate = if rate_per_sec.is_finite() && rate_per_sec > 0.0 {
+            rate_per_sec
+        } else {
+            PLAY_RATE_PER_SEC
+        };
+        let cap = if burst.is_finite() && burst >= 1.0 {
+            burst
+        } else {
+            PLAY_RATE_BURST
+        };
+        Self {
+            rate_per_sec: rate,
+            burst: cap,
+            state: tokio::sync::Mutex::new(PlayRateState {
+                tokens: cap,
+                last: Instant::now(),
+            }),
+        }
+    }
+
+    pub async fn try_acquire(&self) -> bool {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(st.last).as_secs_f64();
+        st.last = now;
+        st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.burst);
+        if st.tokens >= 1.0 {
+            st.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Extracts `(file_id, size)` from a `/playgy/...` request path (filename may be omitted).
@@ -113,14 +203,37 @@ fn plain_text(status: StatusCode, msg: &str) -> Response {
         .unwrap()
 }
 
+fn rate_limited_response() -> Response {
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::RETRY_AFTER, "1")
+        .body(Body::from("too many requests"))
+        .unwrap_or_else(|_| plain_text(StatusCode::TOO_MANY_REQUESTS, "too many requests"))
+}
+
 /// 播放网关共用实现（主站 /playgy 与内置 Emby 反代 /playgy 共用）：
-/// 校验 HMAC 签名后实时向光鸭换取直链并返回 302，不暴露光鸭 token 与签名直链。
-pub async fn playgy_response(state: &AppState, file_id: &str, size: i64, sig: &str) -> Response {
-    if !verify_play(&state.crypto_key, file_id, size, sig) {
-        return plain_text(StatusCode::FORBIDDEN, "invalid signature");
-    }
+/// 校验 HMAC 签名与 `exp` 过期时间（并做进程级限速）后实时向光鸭换取直链并返回 302。
+pub async fn playgy_response(
+    state: &AppState,
+    file_id: &str,
+    size: i64,
+    sig: &str,
+    exp: Option<i64>,
+) -> Response {
     if file_id.is_empty() || file_id.len() > 128 {
         return plain_text(StatusCode::BAD_REQUEST, "invalid file id");
+    }
+    let Some(exp) = exp else {
+        return plain_text(StatusCode::FORBIDDEN, "invalid or expired signature");
+    };
+    let now = Utc::now().timestamp();
+    if !verify_play_at(&state.crypto_keys.play, file_id, size, exp, sig, now) {
+        return plain_text(StatusCode::FORBIDDEN, "invalid or expired signature");
+    }
+    if !state.play_rate.try_acquire().await {
+        return rate_limited_response();
     }
     match state.guangya.download_url(file_id).await {
         Ok(url) => match HeaderValue::from_str(&url) {
@@ -211,6 +324,7 @@ struct DesiredItem {
 }
 
 #[derive(Debug, FromRow)]
+#[allow(dead_code)]
 struct StrmRow {
     id: i64,
     source_id: String,
@@ -245,13 +359,22 @@ pub fn auto_sync_ready(cfg: &StrmSettings) -> bool {
 /// 作品确认入库后调用：若开启「入库后自动同步」则后台启动一次 STRM 同步（同步内容跟随已保存的同步内容开关）。
 /// 返回是否成功启动；已有同步进行中时返回 false。
 pub async fn spawn_library_auto_sync(state: &AppState) -> bool {
-    let Ok(cfg) = settings::load_strm(&state.pool, &state.crypto_key).await else {
+    let Ok(cfg) = settings::load_strm(&state.pool, &state.crypto_keys).await else {
         return false;
     };
     if !auto_sync_ready(&cfg) {
         return false;
     }
     spawn_sync(state.clone())
+}
+
+/// RAII guard：任务退出（正常返回或 panic unwind）都会把 `strm_running` 复位。
+struct RunningFlagGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Starts a background sync if none is running. Returns false when already running.
@@ -264,35 +387,53 @@ pub fn spawn_sync(state: AppState) -> bool {
         return false;
     }
     tokio::spawn(async move {
-        let payload = match run_sync(&state).await {
-            Ok(stats) => json!({
+        let _running_guard = RunningFlagGuard(state.strm_running.clone());
+        use futures::FutureExt;
+        let outcome = std::panic::AssertUnwindSafe(run_sync(&state))
+            .catch_unwind()
+            .await;
+        let payload = match outcome {
+            Ok(Ok(stats)) => json!({
                 "ok": stats.error_count == 0,
                 "finishedAt": Utc::now().to_rfc3339(),
                 "stats": stats,
                 "message": if stats.error_count == 0 { "同步完成".to_string() } else { format!("同步完成，但有 {} 个错误", stats.error_count) },
             }),
-            Err(e) => json!({
+            Ok(Err(e)) => json!({
                 "ok": false,
                 "finishedAt": Utc::now().to_rfc3339(),
                 "message": e.to_string(),
             }),
+            Err(payload) => {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                tracing::error!("strm sync panicked: {detail}");
+                json!({
+                    "ok": false,
+                    "finishedAt": Utc::now().to_rfc3339(),
+                    "message": "STRM 同步异常中断（内部错误），请查看服务日志后重试",
+                })
+            }
         };
         let _ = settings::set_raw(&state.pool, "strm_status", payload).await;
-        state.strm_running.store(false, Ordering::SeqCst);
+        // `_running_guard` 在作用域结束时自动复位 strm_running。
     });
     true
 }
 
 pub async fn run_sync(state: &AppState) -> AppResult<SyncStats> {
-    let cfg = settings::load_strm(&state.pool, &state.crypto_key).await?;
+    let cfg = settings::load_strm(&state.pool, &state.crypto_keys).await?;
     let strm_root = PathBuf::from(&cfg.data_dir).join("strm");
     if cfg.sources.is_empty() {
         // No sources configured: clean up files generated by previously removed sources.
         let mut stats = SyncStats::default();
         let active: HashSet<String> = HashSet::new();
         cleanup_removed_sources(state, &strm_root, &active, &mut stats).await;
-        cleanup_orphan_metadata(state, &strm_root, &mut stats).await;
-        remove_empty_subdirs(&strm_root);
+        let managed_roots: HashSet<PathBuf> = HashSet::new();
+        cleanup_orphan_metadata(state, &strm_root, &managed_roots, &mut stats).await;
         return Ok(stats);
     }
     if cfg.base_url.trim().is_empty() {
@@ -304,14 +445,21 @@ pub async fn run_sync(state: &AppState) -> AppResult<SyncStats> {
 
     let mut stats = SyncStats::default();
     let mut font_lib = if cfg.embed_ass_fonts {
-        let local_font_dir = Path::new(cfg.local_font_dir.trim());
-        let local_font = if cfg.local_font_dir.trim().is_empty() {
+        let local_font: Option<PathBuf> = if cfg.local_font_dir.trim().is_empty() {
             None
         } else {
-            Some(local_font_dir)
+            Some(PathBuf::from(cfg.local_font_dir.trim()))
         };
-        let mut lib = FontLibrary::new(Path::new(&cfg.data_dir), local_font);
-        match lib.scan_local() {
+        let data_dir = PathBuf::from(&cfg.data_dir);
+        // 字体目录扫描与字体元数据解析均为阻塞文件 IO/CPU 操作，放入 blocking 线程池避免卡住 runtime。
+        let (lib, scan_res) = tokio::task::spawn_blocking(move || {
+            let mut lib = FontLibrary::new(&data_dir, local_font.as_deref());
+            let res = lib.scan_local();
+            (lib, res)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("扫描本地字体目录任务异常：{e}")))?;
+        match scan_res {
             Ok(n) => {
                 if n > 0 {
                     tracing::info!("strm: loaded {n} local fonts for ASS embedding");
@@ -341,12 +489,17 @@ pub async fn run_sync(state: &AppState) -> AppResult<SyncStats> {
         {
             stats.push_error(format!("[{}] {e}", src.name));
         }
-        remove_empty_subdirs(&out_root);
+        remove_empty_subdirs_async(&out_root).await;
     }
 
     cleanup_removed_sources(state, &strm_root, &active, &mut stats).await;
-    cleanup_orphan_metadata(state, &strm_root, &mut stats).await;
-    remove_empty_subdirs(&strm_root);
+    // 仅对当前仍配置的源目录子树清理未索引残留，避免误删用户自行放入 STRM 根目录的文件。
+    let managed_roots: HashSet<PathBuf> = cfg
+        .sources
+        .iter()
+        .map(|s| strm_root.join(&s.name))
+        .collect();
+    cleanup_orphan_metadata(state, &strm_root, &managed_roots, &mut stats).await;
     Ok(stats)
 }
 
@@ -590,7 +743,7 @@ async fn collect_desired(
                         continue;
                     }
                     let ext = subtitle::ext_of(&f.file_name);
-                    if !FONT_EXTS.contains(&ext.as_str()) {
+                    if !subtitle::FONT_EXTS.contains(&ext.as_str()) {
                         continue;
                     }
                     if cfg.embed_ass_fonts {
@@ -634,13 +787,15 @@ async fn collect_desired(
             video_stems.push(stem.clone());
             video_files.push((f, stem));
         }
+        let play_exp = current_play_exp();
         for (f, stem) in &video_files {
             let content = play_url(
                 &cfg.base_url,
-                &state.crypto_key,
+                &state.crypto_keys.play,
                 &f.file_id,
                 f.file_size,
                 &f.file_name,
+                play_exp,
             );
             out.push(DesiredItem {
                 rel_path: join_rel(&rel_dir, &format!("{stem}.strm")),
@@ -666,9 +821,9 @@ async fn collect_desired(
                     continue;
                 }
                 let ext = subtitle::ext_of(&f.file_name);
-                let (kind, enabled) = if SUB_EXTS.contains(&ext.as_str()) {
+                let (kind, enabled) = if subtitle::SUBTITLE_EXTS.contains(&ext.as_str()) {
                     ("subtitle", true)
-                } else if AUDIO_EXTS.contains(&ext.as_str()) {
+                } else if subtitle::AUDIO_EXTS.contains(&ext.as_str()) {
                     ("audio", cfg.sync_audio)
                 } else if EXTRA_EXTS.contains(&ext.as_str()) {
                     ("extra", cfg.sync_extras)
@@ -748,6 +903,16 @@ async fn cleanup_removed_sources(
     }
 }
 
+/// 字幕/字体等有限下载的整体超时（秒，默认 300，可用 `GUANGYA_DOWNLOAD_TIMEOUT_SECS` 覆盖，范围 30–3600）。
+fn download_timeout_secs() -> u64 {
+    std::env::var("GUANGYA_DOWNLOAD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(30, 3600))
+        .unwrap_or(300)
+}
+
 pub(crate) async fn download_cloud_file(state: &AppState, file_id: &str, dest: &Path) -> Result<(), String> {
     let url = state
         .guangya
@@ -758,6 +923,7 @@ pub(crate) async fn download_cloud_file(state: &AppState, file_id: &str, dest: &
         .guangya
         .download_client()
         .get(&url)
+        .timeout(Duration::from_secs(download_timeout_secs()))
         .send()
         .await
         .map_err(|e| format!("下载请求失败：{e}"))?;
@@ -841,7 +1007,7 @@ fn join_rel(base: &str, name: &str) -> String {
     }
 }
 
-fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut path = root.to_path_buf();
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
@@ -857,7 +1023,14 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 pub fn is_within(root: &Path, path: &Path) -> bool {
-    path.starts_with(root) && path != root
+    // 先做词法判断，再用 canonicalize 解析符号链接与 `..` 后复核，防止目录内软链把删除/读取引到根外。
+    if !(path.starts_with(root) && path != root) {
+        return false;
+    }
+    match (root.canonicalize(), path.canonicalize()) {
+        (Ok(r), Ok(p)) => p.starts_with(&r) && p != r,
+        _ => false,
+    }
 }
 
 /// Emby 在 STRM 同目录自动生成的元数据/图片扩展名（nfo、海报、剧照、缩略图等）。
@@ -914,15 +1087,34 @@ fn owned_by_tracked_video(lower_name: &str, video_stems: &[String]) -> bool {
     })
 }
 
-/// 清理不再受 `strm_files` 索引管理的残留文件（主要是 Emby 生成的 .nfo / 图片，以及整目录残留）：
-/// - 子树下已没有任何受管文件的目录：删除其中全部文件并移除目录（如已删除作品/已移除源留下的 NFO/海报目录）；
+/// 清理不再受 `strm_files` 索引管理的残留文件（主要是 Emby 生成的 .nfo / 图片，以及空目录残留）：
 /// - 仍有受管文件的目录：删除已移除视频对应的 `.nfo` / 同主名图片 / 未索引 `.strm`，保留受管文件、
-///   目录级元数据（tvshow.nfo / season.nfo / poster 等）以及仍受管视频的同主名附属文件。
+///   目录级元数据（tvshow.nfo / season.nfo / poster 等）以及仍受管视频的同主名附属文件；
+/// - 子树下已没有任何受管文件的目录：只删除明确由 Emby/本工具生成的元数据/图片/`.strm` 文件，
+///   保留用户自行放入的其它文件，并在目录为空时才删除目录（绝不 `remove_dir_all` 整棵未索引目录）。
 /// 返回该目录子树是否包含受管文件。
-fn sweep_orphans(dir: &Path, tracked: &HashSet<PathBuf>, removed: &mut usize) -> bool {
+fn is_generated_strm(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 2048];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.contains("/playgy/") && (text.contains("http://") || text.contains("https://"))
+}
+
+fn sweep_orphans(
+    dir: &Path,
+    tracked: &HashSet<PathBuf>,
+    managed_roots: &HashSet<PathBuf>,
+    removed: &mut usize,
+) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return false;
     };
+    let managed = managed_roots.iter().any(|root| dir.starts_with(root));
     let mut entries: Vec<(PathBuf, String, bool)> = Vec::new();
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else {
@@ -934,19 +1126,13 @@ fn sweep_orphans(dir: &Path, tracked: &HashSet<PathBuf>, removed: &mut usize) ->
     let mut child_dirs: Vec<(PathBuf, bool)> = Vec::new();
     for (p, _name, is_dir) in &entries {
         if *is_dir {
-            let child_has = sweep_orphans(p, tracked, removed);
+            let child_has = sweep_orphans(p, tracked, managed_roots, removed);
             if child_has {
                 has_tracked = true;
             }
             child_dirs.push((p.clone(), child_has));
         } else if tracked.contains(p) {
             has_tracked = true;
-        }
-    }
-    // 无受管文件的子目录：递归清理后整目录移除
-    for (p, child_has) in child_dirs {
-        if !child_has {
-            let _ = std::fs::remove_dir_all(&p);
         }
     }
     let video_stems: Vec<String> = entries
@@ -960,31 +1146,64 @@ fn sweep_orphans(dir: &Path, tracked: &HashSet<PathBuf>, removed: &mut usize) ->
                 .to_string()
         })
         .collect();
-    for (p, name, is_dir) in &entries {
+    // 当前目录存在非生成物扩展名的用户文件/自建 .strm 时，未受管目录整体视为用户目录，不清理任何文件。
+    let has_user_content = entries.iter().any(|(p, name, is_dir)| {
         if *is_dir || tracked.contains(p) {
-            continue;
+            return false;
         }
         let lower = name.to_ascii_lowercase();
-        if has_tracked {
-            let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-            let removable = ext == "strm" || is_emby_meta_ext(ext);
-            if !removable {
+        let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        if ext == "strm" {
+            !is_generated_strm(p)
+        } else {
+            !is_emby_meta_ext(ext)
+        }
+    });
+    // 非当前配置源目录的子树一律不删除文件（只递归统计受管文件），避免误删用户文件。
+    if managed && (has_tracked || !has_user_content) {
+        for (p, name, is_dir) in &entries {
+            if *is_dir || tracked.contains(p) {
                 continue;
             }
-            let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lower);
-            if is_folder_level_meta(stem) || owned_by_tracked_video(&lower, &video_stems) {
+            let lower = name.to_ascii_lowercase();
+            let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            // 只处理明确可删除的生成物/元数据扩展名；用户自行放入的其它文件（.mkv/.ass/.txt 等）一律保留。
+            if !(ext == "strm" || is_emby_meta_ext(ext)) {
                 continue;
+            }
+            if ext == "strm" && !is_generated_strm(p) {
+                // 仅删除本工具生成的 /playgy/ 播放地址 STRM，保护用户自建 .strm。
+                continue;
+            }
+            if has_tracked {
+                let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lower);
+                if is_folder_level_meta(stem) || owned_by_tracked_video(&lower, &video_stems) {
+                    continue;
+                }
+            }
+            if std::fs::remove_file(p).is_ok() {
+                *removed += 1;
             }
         }
-        if std::fs::remove_file(p).is_ok() {
-            *removed += 1;
+    }
+    // 无受管文件的子目录只在其已经为空时用 remove_dir 移除；包含用户文件的目录保留。
+    if managed {
+        for (p, child_has) in child_dirs {
+            if !child_has {
+                let _ = std::fs::remove_dir(&p);
+            }
         }
     }
     has_tracked
 }
 
 /// 同步收尾：清理不再被 `strm_files` 引用的 Emby 元数据（NFO/海报/剧照等）与空目录残留。
-async fn cleanup_orphan_metadata(state: &AppState, strm_root: &Path, stats: &mut SyncStats) {
+async fn cleanup_orphan_metadata(
+    state: &AppState,
+    strm_root: &Path,
+    managed_roots: &HashSet<PathBuf>,
+    stats: &mut SyncStats,
+) {
     if !strm_root.is_dir() {
         return;
     }
@@ -999,9 +1218,21 @@ async fn cleanup_orphan_metadata(state: &AppState, strm_root: &Path, stats: &mut
         }
     };
     let tracked: HashSet<PathBuf> = rows.into_iter().map(PathBuf::from).collect();
-    let mut removed = 0usize;
-    let _ = sweep_orphans(strm_root, &tracked, &mut removed);
+    let root = strm_root.to_path_buf();
+    let managed = managed_roots.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = 0usize;
+        let _ = sweep_orphans(&root, &tracked, &managed, &mut removed);
+        removed
+    })
+    .await
+    .unwrap_or(0);
     stats.removed += removed;
+}
+
+async fn remove_empty_subdirs_async(root: &Path) {
+    let root = root.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || remove_empty_subdirs(&root)).await;
 }
 
 fn remove_empty_subdirs(root: &Path) {
@@ -1033,19 +1264,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_and_verify_play_url() {
+    fn sign_and_verify_play_url_with_expiry() {
         let key = [7u8; 32];
-        let sig = sign_play(&key, "123456", 2048);
-        assert!(verify_play(&key, "123456", 2048, &sig));
-        assert!(!verify_play(&key, "123456", 2049, &sig));
-        assert!(!verify_play(&key, "123457", 2048, &sig));
+        let exp = 2_000_000_000i64;
+        let sig = sign_play(&key, "123456", 2048, exp);
+        assert!(verify_play(&key, "123456", 2048, exp, &sig));
+        assert!(!verify_play(&key, "123456", 2049, exp, &sig));
+        assert!(!verify_play(&key, "123457", 2048, exp, &sig));
+        assert!(!verify_play(&key, "123456", 2048, exp + 1, &sig));
 
-        let url = play_url("http://192.168.1.10:3000/", &key, "123456", 2048, "测试 影片.mkv");
+        let url = play_url(
+            "http://192.168.1.10:3000/",
+            &key,
+            "123456",
+            2048,
+            "测试 影片.mkv",
+            exp,
+        );
         assert!(url.starts_with("http://192.168.1.10:3000/playgy/123456/2048/"));
-        assert!(url.contains("?sig="));
+        assert!(url.contains(&format!("?exp={exp}&sig={sig}")));
         let (fid, size) = parse_play_target_from_str(&url).unwrap();
         assert_eq!(fid, "123456");
         assert_eq!(size, 2048);
+    }
+
+    #[test]
+    fn play_signature_rejects_expired_and_tampered_urls() {
+        let key = [9u8; 32];
+        let now = 1_800_000_000i64;
+        let exp = now + 3600;
+        let sig = sign_play(&key, "file-1", 4096, exp);
+        assert!(verify_play_at(&key, "file-1", 4096, exp, &sig, now));
+        assert!(verify_play_at(&key, "file-1", 4096, exp, &sig, exp - 1));
+        assert!(!verify_play_at(&key, "file-1", 4096, exp, &sig, exp));
+        assert!(!verify_play_at(&key, "file-1", 4096, exp, &sig, exp + 1));
+        // 修改过期时间/大小/文件 ID 或替换签名都必须失败
+        assert!(!verify_play_at(&key, "file-1", 4096, exp + 1, &sig, now));
+        assert!(!verify_play_at(&key, "file-1", 4097, exp, &sig, now));
+        assert!(!verify_play_at(&key, "file-2", 4096, exp, &sig, now));
+        assert!(!verify_play_at(&key, "file-1", 4096, exp, "not-a-valid-signature", now));
+    }
+
+    #[test]
+    fn play_key_rotation_does_not_affect_settings_keys_and_invalidates_old_signatures() {
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let rotated_secret = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let keys = crate::crypto::CryptoKeys::derive(secret);
+        let rotated = crate::crypto::CryptoKeys::derive_with_play_secret(secret, Some(rotated_secret));
+        assert_eq!(keys.settings, rotated.settings);
+        assert_eq!(keys.legacy, rotated.legacy);
+        assert_ne!(keys.play, rotated.play);
+
+        let exp = 2_000_000_000i64;
+        let old_sig = sign_play(&keys.play, "123456", 2048, exp);
+        let old_url_sig = old_sig.clone();
+        assert!(verify_play(&keys.play, "123456", 2048, exp, &old_sig));
+        assert!(!verify_play(&rotated.play, "123456", 2048, exp, &old_url_sig));
+        // settings 密钥不受 PLAYGY_SECRET 轮换影响
+        let enc = crate::crypto::encrypt_secret(&keys.settings, "tmdb-key").unwrap();
+        assert_eq!(crate::crypto::decrypt_secret(&rotated, &enc).unwrap(), "tmdb-key");
+    }
+
+    #[tokio::test]
+    async fn play_rate_limiter_limits_burst_and_refills() {
+        let limiter = PlayRateLimiter::with_limits(1000.0, 2.0);
+        assert!(limiter.try_acquire().await);
+        assert!(limiter.try_acquire().await);
+        assert!(!limiter.try_acquire().await);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(limiter.try_acquire().await);
+    }
+
+    #[test]
+    fn play_url_ttl_env_is_parsed_and_clamped() {
+        // 这里只验证默认值/范围函数不会 panic；不修改进程环境变量以免影响并行测试。
+        let ttl = play_url_ttl_secs();
+        assert!(ttl >= MIN_PLAY_URL_TTL_SECS && ttl <= MAX_PLAY_URL_TTL_SECS);
     }
 
     #[test]
@@ -1092,7 +1386,10 @@ mod tests {
         w(&season1.join("Show - S01E01.mkv-thumb.jpg"), "jpg");
         w(&season1.join("Show - S01E02.mkv.nfo"), "stale nfo");
         w(&season1.join("Show - S01E02.mkv-thumb.jpg"), "stale jpg");
-        w(&season1.join("Show - S01E02.mkv.strm"), "stale strm");
+        w(
+            &season1.join("Show - S01E02.mkv.strm"),
+            "http://example.test/playgy/1/2/a",
+        );
         w(&season1.join("season.nfo"), "season meta");
         w(&show.join("tvshow.nfo"), "show meta");
         w(&show.join("poster.jpg"), "poster");
@@ -1105,13 +1402,18 @@ mod tests {
         w(&actors.join("actor.jpg"), "actor");
         w(&old_show.join("tvshow.nfo"), "old");
         w(&old_show.join("poster.jpg"), "old poster");
+        w(&old_show.join("old.strm"), "https://example.test/playgy/1/2/old");
         w(&old_season.join("Old - S01E01.mkv.nfo"), "old ep nfo");
 
         let tracked: HashSet<PathBuf> = [ep1.clone(), ep3.clone()].into_iter().collect();
+        let managed: HashSet<PathBuf> = [base.join("library")].into_iter().collect();
         let mut removed = 0usize;
-        let has = sweep_orphans(&base, &tracked, &mut removed);
+        let has = sweep_orphans(&base, &tracked, &managed, &mut removed);
         assert!(has);
-        assert_eq!(removed, 7, "stale ep sidecars(2)+stale strm(1)+old show nfo/poster/ep nfo(3)+actor image(1)");
+        assert_eq!(
+            removed, 8,
+            "stale ep sidecars(2)+stale strm(1)+old show nfo/poster/strm/ep nfo(4)+actor image(1)"
+        );
         assert!(ep1.exists() && ep3.exists());
         assert!(season1.join("Show - S01E01.mkv.nfo").exists());
         assert!(season1.join("Show - S01E01.mkv-thumb.jpg").exists());
@@ -1127,4 +1429,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn sweep_orphans_preserves_user_files_in_unindexed_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "gymedia-strm-preserve-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let orphan = base.join("library/Old Show");
+        let nested = orphan.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(orphan.join("tvshow.nfo"), "nfo").unwrap();
+        std::fs::write(orphan.join("poster.jpg"), "jpg").unwrap();
+        std::fs::write(orphan.join("user_notes.txt"), "keep me").unwrap();
+        std::fs::write(orphan.join("home_video.mkv"), "keep me too").unwrap();
+        std::fs::write(orphan.join("user.strm"), "custom user strm").unwrap();
+        std::fs::write(
+            orphan.join("generated.strm"),
+            "http://example.test/playgy/1/2/a",
+        )
+        .unwrap();
+        std::fs::write(nested.join("readme.md"), "keep nested").unwrap();
+
+        let tracked: HashSet<PathBuf> = HashSet::new();
+        // 1) 非当前配置源目录的子树：不删除任何文件，即使是 .nfo/.jpg 等生成物扩展名
+        let mut removed = 0usize;
+        let no_managed: HashSet<PathBuf> = HashSet::new();
+        let has = sweep_orphans(&base, &tracked, &no_managed, &mut removed);
+        assert!(!has);
+        assert_eq!(removed, 0);
+        assert!(orphan.join("tvshow.nfo").exists());
+        assert!(orphan.join("poster.jpg").exists());
+
+        // 2) 当前配置源目录内但目录含用户自建文件（含 .strm）：整个未受管目录视为用户目录，全部保留
+        let managed: HashSet<PathBuf> = [base.join("library")].into_iter().collect();
+        let has = sweep_orphans(&base, &tracked, &managed, &mut removed);
+        assert!(!has);
+        assert_eq!(removed, 0, "directory with user content must be preserved untouched");
+        assert!(orphan.join("tvshow.nfo").exists());
+        assert!(orphan.join("poster.jpg").exists());
+        assert!(orphan.join("generated.strm").exists());
+        assert!(orphan.join("user_notes.txt").exists());
+        assert!(orphan.join("home_video.mkv").exists());
+        assert!(orphan.join("user.strm").exists());
+        assert!(nested.join("readme.md").exists());
+        assert!(orphan.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_within_rejects_outside_root_and_root_itself() {
+        let base = std::env::temp_dir().join(format!(
+            "gymedia-strm-within-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = root.join("a.strm");
+        let outside_file = outside.join("b.strm");
+        std::fs::write(&inside_file, "x").unwrap();
+        std::fs::write(&outside_file, "x").unwrap();
+        assert!(is_within(&root, &inside_file));
+        assert!(!is_within(&root, &outside_file));
+        assert!(!is_within(&root, &root));
+        assert!(!is_within(&root, &root.join("does-not-exist.strm")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

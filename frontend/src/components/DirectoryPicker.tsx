@@ -45,6 +45,7 @@ export function DirectoryPicker({
   const [stack, setStack] = useState<Crumb[]>([{ id: "", name: "云盘" }]);
   const [dirs, setDirs] = useState<DirItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [resolving, setResolving] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [error, setError] = useState("");
@@ -55,18 +56,66 @@ export function DirectoryPicker({
     if (!open) return;
     setError("");
     setNewName("");
-    if (initialDir?.id) {
-      setStack([
-        { id: "", name: "云盘" },
-        { id: initialDir.id, name: initialDir.name },
-      ]);
-    } else {
-      setStack([{ id: "", name: "云盘" }]);
+    let cancelled = false;
+    const base: Crumb[] = [{ id: "", name: "云盘" }];
+    const initial = initialDir;
+    if (!initial?.id) {
+      setStack(base);
+      setResolving(false);
+      return;
     }
+    const fallback = [...base, { id: initial.id, name: initial.name }];
+    const segments = (initial.path || "")
+      .split("/")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setStack(base);
+    if (segments.length === 0) {
+      setStack(fallback);
+      setResolving(false);
+      return;
+    }
+    setResolving(true);
+    (async () => {
+      try {
+        const resolved: Crumb[] = [...base];
+        let parentId = "";
+        for (const segment of segments) {
+          const r = await api<{ dirs: DirItem[] }>(
+            `/api/cloud/dirs?parentId=${encodeURIComponent(parentId)}`,
+          );
+          const list = r.dirs || [];
+          const found =
+            list.find((d) => d.name === segment) ||
+            list.find((d) => d.name.toLowerCase() === segment.toLowerCase());
+          if (!found) {
+            if (!cancelled) setStack(fallback);
+            return;
+          }
+          resolved.push({ id: found.id, name: found.name });
+          parentId = found.id;
+        }
+        if (cancelled) return;
+        const last = resolved[resolved.length - 1];
+        if (!last) {
+          setStack(fallback);
+        } else {
+          if (last.id !== initial.id) last.id = initial.id;
+          setStack(resolved);
+        }
+      } catch {
+        if (!cancelled) setStack(fallback);
+      } finally {
+        if (!cancelled) setResolving(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [open, initialDir]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || resolving) return;
     let cancelled = false;
     setLoading(true);
     setError("");
@@ -86,7 +135,7 @@ export function DirectoryPicker({
     return () => {
       cancelled = true;
     };
-  }, [open, current.id]);
+  }, [open, current.id, resolving]);
 
   const enter = (d: DirItem) => setStack((s) => [...s, { id: d.id, name: d.name }]);
   const goUp = () => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s));
@@ -133,8 +182,9 @@ export function DirectoryPicker({
             <span key={`${c.id}-${i}`} className="flex items-center">
               {i > 0 && <span className="mx-1 text-slate-300">/</span>}
               <button
+                type="button"
                 className={cn(
-                  "rounded-lg px-1.5 py-0.5 transition hover:bg-white",
+                  "max-w-full break-all rounded-lg px-1.5 py-0.5 transition hover:bg-white",
                   i === stack.length - 1 ? "font-semibold text-slate-900" : "text-slate-500",
                 )}
                 onClick={() => setStack((s) => s.slice(0, i + 1))}
@@ -172,7 +222,7 @@ export function DirectoryPicker({
         </div>
 
         <div className="min-h-[220px] max-h-[300px] overflow-y-auto rounded-2xl border border-white/60 bg-white/40 p-2">
-          {loading ? (
+          {loading || resolving ? (
             <Loading className="h-40" />
           ) : error ? (
             <div className="flex h-40 items-center justify-center px-6 text-center text-sm text-rose-600">
@@ -184,13 +234,13 @@ export function DirectoryPicker({
               暂无文件夹
             </div>
           ) : (
-            <div className="grid gap-1 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
               {dirs.map((d) => (
                 <button
                   key={d.id}
-                  onDoubleClick={() => enter(d)}
+                  type="button"
                   onClick={() => enter(d)}
-                  className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm text-slate-700 transition hover:bg-white/90"
+                  className="flex min-w-0 items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm text-slate-700 transition hover:bg-white/90"
                 >
                   <Folder className="h-4 w-4 shrink-0 fill-amber-300/80 text-amber-500" />
                   <span className="truncate">{d.name}</span>
@@ -204,7 +254,7 @@ export function DirectoryPicker({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button variant="gradient" onClick={choose} disabled={!current.id}>
+          <Button variant="gradient" onClick={choose} disabled={!current.id || resolving}>
             <Check /> 选择当前目录
           </Button>
         </DialogFooter>

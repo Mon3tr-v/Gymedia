@@ -21,8 +21,6 @@ mod version;
 
 use std::sync::Arc;
 
-use axum::http::Method;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 #[tokio::main]
@@ -35,10 +33,13 @@ async fn main() {
         )
         .init();
 
-    let cfg = config::AppConfig::from_env();
-    if cfg.app_secret.contains("change-me") {
-        tracing::warn!("APP_SECRET is using the insecure development default; change it in production");
-    }
+    let cfg = match config::AppConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
 
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(12)
@@ -50,12 +51,17 @@ async fn main() {
         .await
         .expect("failed to run database migrations");
 
+    let keys =
+        crypto::CryptoKeys::derive_with_play_secret(&cfg.app_secret, cfg.playgy_secret.as_deref());
+    if let Err(e) = settings::migrate_settings_secrets(&pool, &keys).await {
+        tracing::error!("failed to migrate settings secrets to enc:v2: {e}");
+    }
+
     let redis = redis::Client::open(cfg.redis_url.clone()).expect("invalid REDIS_URL");
-    let key = crypto::derive_key(&cfg.app_secret);
     let device_id = settings::get_or_create_device_id(&pool)
         .await
         .expect("failed to load device id");
-    let guangya = guangya::GuangyaManager::new(pool.clone(), key, device_id)
+    let guangya = guangya::GuangyaManager::new(pool.clone(), keys.clone(), device_id)
         .await
         .expect("failed to init guangya manager");
     let bus = bus::EventBus::new();
@@ -71,7 +77,7 @@ async fn main() {
         pool,
         redis,
         config: Arc::new(cfg.clone()),
-        crypto_key: Arc::new(key),
+        crypto_keys: Arc::new(keys),
         bus,
         guangya,
         probe_token: uuid::Uuid::new_v4().simple().to_string(),
@@ -80,7 +86,8 @@ async fn main() {
         miaochuan: Arc::new(miaochuan::MiaochuanRuntime::default()),
         ops: Arc::new(ops::OperationManager::new()),
         dir_cache: Arc::new(pipeline::mover::DirCache::new()),
-        rematch_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+        cloud_write_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+        play_rate: Arc::new(strm::PlayRateLimiter::default()),
     };
 
     // Built-in Emby reverse proxy (302 direct playback) on its own port.
@@ -95,23 +102,15 @@ async fn main() {
     }
 
     jobs::recover_stale_tasks(&state).await;
+    if let Err(e) = jobs::recover_interrupted_media(&state).await {
+        tracing::error!("failed to recover interrupted media files: {e}");
+    }
     miaochuan::recover_stale(&state.pool).await;
+    miaochuan::spawn_pending_upload_reaper();
     jobs::spawn_scheduler(state.clone());
 
-    let app = api::router(state.clone())
-        .layer(TraceLayer::new_for_http())
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods([
-                    Method::GET,
-                    Method::POST,
-                    Method::PUT,
-                    Method::DELETE,
-                    Method::OPTIONS,
-                ])
-                .allow_headers(Any),
-        );
+    // 仅同源部署（nginx / Vite 开发代理），不启用跨域 CORS；避免任意网站携带 token 调用 API。
+    let app = api::router(state.clone()).layer(TraceLayer::new_for_http());
 
     tracing::info!("gymedia backend listening on {}", cfg.bind_addr);
     axum::serve(listener, app).await.expect("server error");

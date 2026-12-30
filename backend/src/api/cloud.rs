@@ -65,6 +65,12 @@ pub async fn mkdir(
     if name.chars().count() > 100 {
         return Err(AppError::bad("目录名过长"));
     }
+    let _permit = state
+        .cloud_write_gate
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("云盘写操作闸门已关闭"))?;
     let d = state
         .guangya
         .create_dir(req.parent_id.trim(), name)
@@ -106,6 +112,12 @@ pub async fn create_default_dirs(
         let p = root.path.trim().trim_end_matches('/').to_string();
         if p.is_empty() { "/".to_string() } else { p }
     };
+    let _gate = state
+        .cloud_write_gate
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("云盘写操作闸门已关闭"))?;
     let existing = state
         .guangya
         .list_all(&root.id)

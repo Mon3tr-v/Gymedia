@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -25,6 +25,7 @@ use serde::de::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{FromRow, PgPool};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{AppError, AppResult};
 use crate::settings;
@@ -46,6 +47,10 @@ const BASE62_ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJK
 const MAX_FILES: usize = 2_000_000;
 /// 上传的秒传 JSON 体积上限（流式落盘，不占内存；nginx client_max_body_size 同步为 512m）
 const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+/// 光鸭 fastlink 外层包装 JSON 的体积上限（只包含短字段 + 超长 link 字符串）
+const MAX_FASTLINK_WRAPPER_BYTES: u64 = 256 * 1024 * 1024;
+/// 光鸭 fastlink 解压后的标准 JSON 体积上限（流式落盘）
+const MAX_FASTLINK_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
 /// 流式解析后分批写入 miaochuan_items 的批大小
 const IMPORT_INSERT_CHUNK: usize = 5_000;
 /// delete_upload_task 合并批量（未命中的 taskId 每攒满 50 个发一次请求）
@@ -223,25 +228,111 @@ impl JobControl {
 }
 
 #[derive(Default)]
+enum RuntimeSlot {
+    #[default]
+    Idle,
+    /// 导入请求正在上传/解析请求体，尚未创建或激活后台任务；防止并发上传绕过互斥。
+    Uploading,
+    Running(Arc<JobControl>),
+}
+
+#[derive(Default)]
 pub struct MiaochuanRuntime {
-    active: Mutex<Option<Arc<JobControl>>>,
+    slot: Mutex<RuntimeSlot>,
 }
 
 impl MiaochuanRuntime {
-    fn lock_active(&self) -> std::sync::MutexGuard<'_, Option<Arc<JobControl>>> {
-        self.active.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, RuntimeSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn active_job_id(&self) -> Option<i64> {
-        self.lock_active().as_ref().map(|c| c.job_id)
+        match &*self.lock_slot() {
+            RuntimeSlot::Running(c) => Some(c.job_id),
+            _ => None,
+        }
     }
     pub fn is_busy(&self) -> bool {
-        self.lock_active().is_some()
+        !matches!(*self.lock_slot(), RuntimeSlot::Idle)
     }
     fn control_for(&self, job_id: i64) -> Option<Arc<JobControl>> {
-        self.lock_active()
-            .as_ref()
-            .filter(|c| c.job_id == job_id)
-            .cloned()
+        match &*self.lock_slot() {
+            RuntimeSlot::Running(c) if c.job_id == job_id => Some(c.clone()),
+            _ => None,
+        }
+    }
+    /// 在读取 512MB 上传请求体前原子占用秒传运行槽；失败（已有上传/任务）返回 None。
+    pub fn try_reserve_upload(self: &Arc<Self>) -> Option<UploadReservation> {
+        let mut slot = self.lock_slot();
+        if matches!(*slot, RuntimeSlot::Idle) {
+            *slot = RuntimeSlot::Uploading;
+            Some(UploadReservation {
+                runtime: self.clone(),
+                armed: true,
+            })
+        } else {
+            None
+        }
+    }
+    fn activate_job(&self, job_id: i64, from_upload: bool) -> AppResult<Arc<JobControl>> {
+        let mut slot = self.lock_slot();
+        match &*slot {
+            RuntimeSlot::Idle => {}
+            RuntimeSlot::Uploading if from_upload => {}
+            _ => {
+                return Err(AppError::conflict(
+                    "已有秒传任务正在进行中，请先等待完成或暂停/取消",
+                ))
+            }
+        }
+        let ctrl = Arc::new(JobControl::new(job_id));
+        *slot = RuntimeSlot::Running(ctrl.clone());
+        Ok(ctrl)
+    }
+    fn release_upload(&self) {
+        let mut slot = self.lock_slot();
+        if matches!(*slot, RuntimeSlot::Uploading) {
+            *slot = RuntimeSlot::Idle;
+        }
+    }
+    fn clear_job(&self, job_id: i64) {
+        let mut slot = self.lock_slot();
+        if matches!(&*slot, RuntimeSlot::Running(c) if c.job_id == job_id) {
+            *slot = RuntimeSlot::Idle;
+        }
+    }
+}
+
+/// 上传阶段占位守卫：提前释放（如上传失败/请求提前返回）或激活为后台任务时转移占位。
+pub struct UploadReservation {
+    runtime: Arc<MiaochuanRuntime>,
+    armed: bool,
+}
+
+impl UploadReservation {
+    pub fn activate(mut self, job_id: i64) -> AppResult<Arc<JobControl>> {
+        let ctrl = self.runtime.activate_job(job_id, true)?;
+        self.armed = false;
+        Ok(ctrl)
+    }
+}
+
+impl Drop for UploadReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.runtime.release_upload();
+        }
+    }
+}
+
+/// 后台任务槽守卫：任务正常结束或 panic unwind 时都会清理运行槽。
+struct JobSlotGuard {
+    runtime: Arc<MiaochuanRuntime>,
+    job_id: i64,
+}
+
+impl Drop for JobSlotGuard {
+    fn drop(&mut self) {
+        self.runtime.clear_job(self.job_id);
     }
 }
 
@@ -511,18 +602,10 @@ struct RawEntry {
     // 原生光鸭 JSON（光鸭秒传插件导出 / Gymedia 导出的光鸭格式）
     #[serde(default)]
     gcid: Option<Value>,
-    #[serde(default)]
-    cid: Option<Value>,
-    #[serde(default, rename = "tripleCid")]
-    triple_cid: Option<Value>,
-    #[serde(default, rename = "wholeCid")]
-    whole_cid: Option<Value>,
     #[serde(default, rename = "fileId")]
     file_id: Option<Value>,
     #[serde(default, rename = "parentId")]
     parent_id: Option<Value>,
-    #[serde(default, rename = "downloadUrl")]
-    download_url: Option<Value>,
     #[serde(default, rename = "sourceGuangya")]
     source_guangya: Option<Value>,
     #[serde(default, rename = "sourceTag")]
@@ -1219,14 +1302,49 @@ fn parse_for_sample(path: &FsPath, want: usize) -> AppResult<SampleParseResult> 
 }
 
 /// 请求体流式写入本地临时文件（不整包进内存），超过上限立即中止。
+/// Drop 时自动清理文件（除非通过 `into_path` 明确移交所有权），避免错误路径/请求取消泄漏临时文件。
 struct TempUpload {
     path: PathBuf,
+    cleanup_on_drop: bool,
 }
 
 impl TempUpload {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cleanup_on_drop: true,
+        }
+    }
+
     async fn cleanup(&self) {
         let _ = tokio::fs::remove_file(&self.path).await;
     }
+
+    /// 放弃自动清理并把路径所有权移交给调用方（暂存缓存/后台任务使用）。
+    fn into_path(mut self) -> PathBuf {
+        self.cleanup_on_drop = false;
+        self.path.clone()
+    }
+}
+
+impl Drop for TempUpload {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 后台定时清理过期的暂存上传文件（避免长期无新上传时 TTL 文件一直占用磁盘）。
+pub fn spawn_pending_upload_reaper() {
+    tokio::spawn(async {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            prune_pending_uploads();
+        }
+    });
 }
 
 fn upload_tmp_dir() -> PathBuf {
@@ -1242,8 +1360,198 @@ fn upload_tmp_dir() -> PathBuf {
     std::env::temp_dir().join("gymedia-miaochuan")
 }
 
+/// 光鸭 fastlink 分享包装：
+/// `{"format":"guangya-fastlink","fileName":"...","fileCount":N,"totalBytes":N,"link":"GYFLCPV2$d<base64url>"}`
+/// 其中 link 去掉 `GYFLCPV2$d` 后是 base64url(raw deflate)，解压后第一行是原始文件名，第二行起是标准
+/// `{"commonPath":...,"files":[...]}` JSON。解析为内部标准 JSON 后再走原有流式解析逻辑。
+#[derive(Debug, Default, Deserialize)]
+struct FastlinkWrapper {
+    #[serde(default)]
+    format: String,
+    #[serde(default)]
+    link: String,
+}
+
+fn expand_fastlink_if_needed(path: &FsPath) -> AppResult<Option<PathBuf>> {
+    let mut head = Vec::with_capacity(4096);
+    {
+        let file = File::open(path)
+            .map_err(|e| AppError::internal(format!("打开临时 JSON 失败：{e}")))?;
+        file.take(4096)
+            .read_to_end(&mut head)
+            .map_err(|e| AppError::internal(format!("读取临时 JSON 失败：{e}")))?;
+    }
+    let head_text = String::from_utf8_lossy(&head);
+    if !head_text.contains("guangya-fastlink") && !head_text.contains("GYFLCPV") {
+        return Ok(None);
+    }
+    let file_len = std::fs::metadata(path)
+        .map_err(|e| AppError::internal(format!("读取临时 JSON 元数据失败：{e}")))?
+        .len();
+    if file_len > MAX_FASTLINK_WRAPPER_BYTES {
+        return Err(AppError::bad(format!(
+            "fastlink 文件过大（上限 {} MB）",
+            MAX_FASTLINK_WRAPPER_BYTES / (1024 * 1024)
+        )));
+    }
+    let wrapper_file = File::open(path)
+        .map_err(|e| AppError::internal(format!("打开临时 JSON 失败：{e}")))?;
+    let wrapper: FastlinkWrapper =
+        serde_json::from_reader(BufReader::with_capacity(1 << 20, wrapper_file))
+            .map_err(|e| AppError::bad(format!("fastlink JSON 解析失败：{e}")))?;
+    if wrapper.format != "guangya-fastlink" {
+        if wrapper.link.starts_with("GYFLCPV") {
+            return Err(AppError::bad(format!(
+                "不支持的 fastlink 格式：{}",
+                if wrapper.format.is_empty() {
+                    "(空)"
+                } else {
+                    &wrapper.format
+                }
+            )));
+        }
+        return Ok(None);
+    }
+    if wrapper.link.len() as u64 > MAX_FASTLINK_WRAPPER_BYTES {
+        return Err(AppError::bad("fastlink 数据过长"));
+    }
+    let body = wrapper
+        .link
+        .strip_prefix("GYFLCPV2$")
+        .ok_or_else(|| AppError::bad("不支持的 fastlink 版本（仅支持 GYFLCPV2）"))?;
+    let encoded = body
+        .strip_prefix('d')
+        .ok_or_else(|| AppError::bad("不支持的 fastlink 压缩标记（仅支持 d/deflate）"))?;
+    let compressed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .map_err(|e| AppError::bad(format!("fastlink 数据编码无效：{e}")))?;
+
+    let tmp_dir = path.parent().unwrap_or_else(|| FsPath::new("."));
+    let out_path = tmp_dir.join(format!("upload-{}.json", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> AppResult<()> {
+        let decoder = flate2::read::DeflateDecoder::new(Cursor::new(compressed));
+        let mut reader = BufReader::with_capacity(1 << 20, decoder);
+        // 第一行是原始导出文件名，真正的 JSON 从第二行开始；最多读取 64KB 防止恶意流无限占用内存。
+        let mut first_line = Vec::new();
+        reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_until(b'\n', &mut first_line)
+            .map_err(|e| AppError::bad(format!("fastlink 解压失败：{e}")))?;
+        if first_line.is_empty() {
+            return Err(AppError::bad("fastlink 解压内容为空"));
+        }
+        let first_content = first_line
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&first_line);
+        let has_newline = first_content.ends_with(b"\n");
+        let starts_json = first_content
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .map(|b| *b == b'{')
+            .unwrap_or(false);
+
+        let out_file = File::create(&out_path)
+            .map_err(|e| AppError::internal(format!("创建 fastlink 临时文件失败：{e}")))?;
+        let mut writer = BufWriter::with_capacity(1 << 20, out_file);
+        if starts_json {
+            writer
+                .write_all(first_content)
+                .map_err(|e| AppError::internal(format!("写入 fastlink 临时文件失败：{e}")))?;
+        } else if !has_newline {
+            return Err(AppError::bad("fastlink 解压内容格式无效（缺少文件名行与 JSON）"));
+        }
+        let mut limited = reader.take(MAX_FASTLINK_EXPANDED_BYTES + 1);
+        let copied = std::io::copy(&mut limited, &mut writer)
+            .map_err(|e| AppError::bad(format!("fastlink 解压失败：{e}")))?;
+        if copied > MAX_FASTLINK_EXPANDED_BYTES {
+            return Err(AppError::bad(format!(
+                "fastlink 解压后内容过大（上限 {} MB）",
+                MAX_FASTLINK_EXPANDED_BYTES / (1024 * 1024)
+            )));
+        }
+        if !starts_json && copied == 0 {
+            return Err(AppError::bad("fastlink 解压内容为空"));
+        }
+        writer
+            .flush()
+            .map_err(|e| AppError::internal(format!("写入 fastlink 临时文件失败：{e}")))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(e);
+    }
+    Ok(Some(out_path))
+}
+
+/// 预览后暂存的已上传秒传 JSON：`parse` 返回 uploadId，`import` 可直接复用同一临时文件，避免重复上传大文件。
+struct PendingUpload {
+    path: PathBuf,
+    created: Instant,
+}
+
+const PENDING_UPLOAD_TTL: Duration = Duration::from_secs(15 * 60);
+const PENDING_UPLOAD_MAX: usize = 4;
+
+static PENDING_UPLOADS: once_cell::sync::Lazy<Mutex<HashMap<String, PendingUpload>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn prune_pending_uploads() {
+    let Ok(mut guard) = PENDING_UPLOADS.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let expired: Vec<String> = guard
+        .iter()
+        .filter(|(_, u)| now.saturating_duration_since(u.created) >= PENDING_UPLOAD_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired {
+        if let Some(u) = guard.remove(&key) {
+            let _ = std::fs::remove_file(&u.path);
+        }
+    }
+}
+
+fn stash_pending_upload(path: PathBuf) -> String {
+    prune_pending_uploads();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    if let Ok(mut guard) = PENDING_UPLOADS.lock() {
+        while guard.len() >= PENDING_UPLOAD_MAX {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, u)| u.created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(u) = guard.remove(&oldest) {
+                let _ = std::fs::remove_file(&u.path);
+            }
+        }
+        guard.insert(
+            id.clone(),
+            PendingUpload {
+                path,
+                created: Instant::now(),
+            },
+        );
+    }
+    id
+}
+
+fn take_pending_upload(id: &str) -> Option<PathBuf> {
+    prune_pending_uploads();
+    let entry = PENDING_UPLOADS.lock().ok()?.remove(id)?;
+    if entry.created.elapsed() >= PENDING_UPLOAD_TTL {
+        let _ = std::fs::remove_file(&entry.path);
+        return None;
+    }
+    Some(entry.path)
+}
+
 async fn receive_body_to_temp(body: Body) -> AppResult<TempUpload> {
-    use tokio::io::AsyncWriteExt;
     let dir = upload_tmp_dir();
     tokio::fs::create_dir_all(&dir)
         .await
@@ -1283,7 +1591,27 @@ async fn receive_body_to_temp(body: Body) -> AppResult<TempUpload> {
         let _ = tokio::fs::remove_file(&path).await;
         return Err(AppError::internal(format!("写入临时文件失败：{e}")));
     }
-    Ok(TempUpload { path })
+    drop(file);
+
+    // 兼容光鸭 fastlink 分享包装文件：自动解压展开为标准秒传 JSON 临时文件。
+    let expand_path = path.clone();
+    let expanded = tokio::task::spawn_blocking(move || expand_fastlink_if_needed(&expand_path)).await;
+    match expanded {
+        Ok(Ok(Some(new_path))) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Ok(TempUpload::new(new_path));
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(e);
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(AppError::internal(format!("解析 fastlink 文件失败：{e}")));
+        }
+    }
+    Ok(TempUpload::new(path))
 }
 
 async fn insert_items_chunk(
@@ -1359,13 +1687,20 @@ pub async fn parse_preview(State(_state): State<AppState>, body: Body) -> AppRes
     let tmp = receive_body_to_temp(body).await?;
     let path = tmp.path.clone();
     let result = tokio::task::spawn_blocking(move || preview_file(&path)).await;
-    tmp.cleanup().await;
     let stats = match result {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(AppError::internal(format!("解析任务失败：{e}"))),
+        Ok(Err(e)) => {
+            tmp.cleanup().await;
+            return Err(e);
+        }
+        Err(e) => {
+            tmp.cleanup().await;
+            return Err(AppError::internal(format!("解析任务失败：{e}")));
+        }
     };
+    let upload_id = stash_pending_upload(tmp.into_path());
     Ok(Json(json!({
+        "uploadId": upload_id,
         "validFiles": stats.valid_count,
         "skippedFiles": stats.skip_count,
         "totalFiles": stats.total_files,
@@ -1390,6 +1725,8 @@ pub struct ImportQuery {
     pub target_dir_path: String,
     pub sample: bool,
     pub sample_count: Option<usize>,
+    /// `/api/miaochuan/parse` 返回的 uploadId：可直接复用预览时上传的临时文件，无需重复上传请求体。
+    pub upload_id: Option<String>,
 }
 
 async fn create_import_job(
@@ -1442,10 +1779,18 @@ pub async fn start_import(
     if target_id.is_empty() {
         return Err(AppError::bad("请先选择存放目录"));
     }
-    if state.miaochuan.is_busy() {
-        return Err(AppError::conflict("已有秒传任务正在进行中，请先等待完成或暂停/取消"));
-    }
-    let tmp = receive_body_to_temp(body).await?;
+    // 先原子占用运行槽再接收 512MB 请求体，避免并发上传各自写满临时文件后才在启动槽被拒。
+    let reservation = state.miaochuan.try_reserve_upload().ok_or_else(|| {
+        AppError::conflict("已有秒传任务正在进行中，请先等待完成或暂停/取消")
+    })?;
+    let tmp = if let Some(upload_id) = q.upload_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let path = take_pending_upload(upload_id).ok_or_else(|| {
+            AppError::bad("上传缓存已过期或不存在，请重新选择文件后重试")
+        })?;
+        TempUpload::new(path)
+    } else {
+        receive_body_to_temp(body).await?
+    };
     let path = tmp.path.clone();
     let sample = q.sample;
     let target_name = q.target_dir_name.trim().to_string();
@@ -1522,15 +1867,19 @@ pub async fn start_import(
             return Err(e);
         }
         tmp.cleanup().await;
-        if let Err(e) = spawn_job(&state, job_id, "import") {
-            let msg = e.to_string();
-            let _ = sqlx::query("UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() WHERE id = $2")
-                .bind(&msg)
-                .bind(job_id)
-                .execute(&state.pool)
-                .await;
-            return Err(e);
-        }
+        let ctrl = match reservation.activate(job_id) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = sqlx::query("UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() WHERE id = $2")
+                    .bind(&msg)
+                    .bind(job_id)
+                    .execute(&state.pool)
+                    .await;
+                return Err(e);
+            }
+        };
+        spawn_activated_job(&state, job_id, "import", ctrl);
         return Ok(Json(json!({ "job": fetch_job(&state.pool, job_id).await? })));
     }
 
@@ -1550,18 +1899,23 @@ pub async fn start_import(
     )
     .await?;
 
-    if let Err(e) = spawn_import_job(&state, job_id, path.clone()) {
-        let msg = e.to_string();
-        let _ = sqlx::query(
-            "UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() WHERE id = $2",
-        )
-        .bind(&msg)
-        .bind(job_id)
-        .execute(&state.pool)
-        .await;
-        tmp.cleanup().await;
-        return Err(e);
-    }
+    let ctrl = match reservation.activate(job_id) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            let _ = sqlx::query(
+                "UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() WHERE id = $2",
+            )
+            .bind(&msg)
+            .bind(job_id)
+            .execute(&state.pool)
+            .await;
+            tmp.cleanup().await;
+            return Err(e);
+        }
+    };
+    let job_path = tmp.into_path();
+    spawn_import_job(&state, job_id, job_path, ctrl);
     Ok(Json(json!({ "job": fetch_job(&state.pool, job_id).await? })))
 }
 
@@ -1664,45 +2018,66 @@ async fn prepare_import(
     Ok(true)
 }
 
-/// 占用秒传运行槽并在后台完成「解析入库 → 秒传处理」，任务生命周期不绑定 HTTP 请求。
-fn spawn_import_job(state: &AppState, job_id: i64, path: PathBuf) -> AppResult<()> {
-    let ctrl = Arc::new(JobControl::new(job_id));
-    {
-        let mut guard = state.miaochuan.lock_active();
-        if guard.is_some() {
-            return Err(AppError::conflict("已有秒传任务正在进行中，请先等待完成或暂停/取消"));
-        }
-        *guard = Some(ctrl.clone());
+/// 在已激活的运行槽上后台完成「解析入库 → 秒传处理」，任务生命周期不绑定 HTTP 请求。
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
+}
+
+async fn mark_import_job_failed(st: &AppState, job_id: i64, msg: &str) {
+    let _ = sqlx::query(
+        "UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() \
+         WHERE id = $2 AND status IN ('pending', 'running')",
+    )
+    .bind(msg)
+    .bind(job_id)
+    .execute(&st.pool)
+    .await;
+}
+
+fn spawn_import_job(state: &AppState, job_id: i64, path: PathBuf, ctrl: Arc<JobControl>) {
     let st = state.clone();
     tokio::spawn(async move {
-        let res = async {
+        use futures::FutureExt;
+        // RAII 清理临时文件：正常结束、错误返回与 panic 展开都会删除临时 JSON。
+        let _tmp_guard = TempFileGuard(path.clone());
+        let _slot_guard = JobSlotGuard {
+            runtime: st.miaochuan.clone(),
+            job_id,
+        };
+        let outcome = std::panic::AssertUnwindSafe(async {
             let ready = prepare_import(&st, job_id, &ctrl, &path).await?;
             if ready {
                 run_import(&st, job_id, ctrl.clone()).await?;
             }
             Ok::<(), AppError>(())
-        }
+        })
+        .catch_unwind()
         .await;
-        if let Err(e) = res {
-            tracing::warn!("miaochuan job {job_id} failed: {e}");
-            let msg = e.to_string();
-            let _ = sqlx::query(
-                "UPDATE miaochuan_jobs SET status = 'failed', message = $1, finished_at = now(), updated_at = now() \
-                 WHERE id = $2 AND status IN ('pending', 'running')",
-            )
-            .bind(&msg)
-            .bind(job_id)
-            .execute(&st.pool)
-            .await;
-        }
-        let _ = tokio::fs::remove_file(&path).await;
-        let mut guard = st.miaochuan.lock_active();
-        if guard.as_ref().map(|c| c.job_id) == Some(job_id) {
-            *guard = None;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("miaochuan job {job_id} failed: {e}");
+                mark_import_job_failed(&st, job_id, &e.to_string()).await;
+            }
+            Err(payload) => {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                tracing::error!("miaochuan job {job_id} panicked: {detail}");
+                mark_import_job_failed(
+                    &st,
+                    job_id,
+                    "秒传任务异常中断（内部错误），请查看服务日志后重试",
+                )
+                .await;
+            }
         }
     });
-    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1779,10 +2154,10 @@ pub async fn list_items(
     Query(q): Query<ItemsQuery>,
 ) -> AppResult<Json<Value>> {
     let _ = fetch_job(&state.pool, id).await?;
-    let page = q.page.unwrap_or(0).max(0);
+    let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
     let filter = q.status.unwrap_or_default();
-    let offset = page * page_size;
+    let offset = (page - 1) * page_size;
     let (total, items): (i64, Vec<ItemView>) = match filter.as_str() {
         "problem" | "problems" => {
             let total: i64 = sqlx::query_scalar(
@@ -1938,11 +2313,18 @@ pub async fn cleanup_sample(State(state): State<AppState>, Path(id): Path<i64>) 
     if root_id.is_empty() {
         return Err(AppError::bad("试跑目录不存在"));
     }
+    let permit = state
+        .cloud_write_gate
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("云盘写操作闸门已关闭"))?;
     state
         .guangya
         .delete_files(&[root_id])
         .await
         .map_err(|e| AppError::upstream(format!("删除试跑目录失败：{e}")))?;
+    drop(permit);
     let mut options = job.options.clone();
     options["sampleCleaned"] = json!(true);
     sqlx::query(
@@ -1963,13 +2345,30 @@ pub async fn download_export(State(state): State<AppState>, Path(id): Path<i64>)
     if job.status != "completed" {
         return Err(AppError::bad("导出尚未完成"));
     }
-    let cfg = settings::load_strm(&state.pool, &state.crypto_key).await?;
+    let cfg = settings::load_strm(&state.pool, &state.crypto_keys).await?;
     let path = PathBuf::from(&cfg.data_dir)
         .join("exports")
         .join(format!("miaochuan-export-{id}.json"));
-    let bytes = tokio::fs::read(&path)
+    // 流式返回导出文件，避免大文件整体读入内存。
+    let len = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| AppError::not_found(format!("导出文件不存在：{e}")))?
+        .len();
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|e| AppError::not_found(format!("导出文件不存在：{e}")))?;
+    let stream = futures::stream::unfold(Some(file), |state| async move {
+        let mut file = state?;
+        let mut buf = vec![0u8; 64 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
     let suggested = job
         .result
         .as_ref()
@@ -1978,30 +2377,33 @@ pub async fn download_export(State(state): State<AppState>, Path(id): Path<i64>)
         .unwrap_or("miaochuan.json");
     let encoded = urlencoding::encode(suggested);
     let disp = format!("attachment; filename=\"miaochuan-export-{id}.json\"; filename*=UTF-8''{encoded}");
-    let len = bytes.len();
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CONTENT_DISPOSITION, disp)
-        .header(header::CONTENT_LENGTH, len as i64)
-        .body(Body::from(bytes))
+        .header(header::CONTENT_LENGTH, len)
+        .body(Body::from_stream(stream))
         .map_err(|e| AppError::internal(e.to_string()))
 }
 
 // ---------- Worker infra ----------
 
+/// 仅从空闲状态原子激活任务（导出/继续暂停任务使用；不能抢占正在上传中的请求）。
 fn spawn_job(state: &AppState, job_id: i64, kind: &str) -> AppResult<()> {
-    let ctrl = Arc::new(JobControl::new(job_id));
-    {
-        let mut guard = state.miaochuan.lock_active();
-        if guard.is_some() {
-            return Err(AppError::conflict("已有秒传任务正在进行中，请先等待完成或暂停/取消"));
-        }
-        *guard = Some(ctrl.clone());
-    }
+    let ctrl = state.miaochuan.activate_job(job_id, false)?;
+    spawn_activated_job(state, job_id, kind, ctrl);
+    Ok(())
+}
+
+/// 在已经激活的运行槽上启动后台任务（含 panic 时清理运行槽的 Drop 守卫）。
+fn spawn_activated_job(state: &AppState, job_id: i64, kind: &str, ctrl: Arc<JobControl>) {
     let st = state.clone();
     let kind = kind.to_string();
     tokio::spawn(async move {
+        let _slot_guard = JobSlotGuard {
+            runtime: st.miaochuan.clone(),
+            job_id,
+        };
         let res = if kind == "export" {
             run_export(&st, job_id, ctrl.clone()).await
         } else {
@@ -2019,12 +2421,7 @@ fn spawn_job(state: &AppState, job_id: i64, kind: &str) -> AppResult<()> {
             .execute(&st.pool)
             .await;
         }
-        let mut guard = st.miaochuan.lock_active();
-        if guard.as_ref().map(|c| c.job_id) == Some(job_id) {
-            *guard = None;
-        }
     });
-    Ok(())
 }
 
 async fn post_with_fallback(state: &AppState, paths: &[&str], body: &Value) -> AppResult<Value> {
@@ -2042,6 +2439,12 @@ async fn ensure_cloud_dir(state: &AppState, rate: &RateLimiter, parent_id: &str,
     let mut rate_hits = 0u64;
     let val = loop {
         rate.acquire(BUCKET_CREATE_DIR).await;
+        let permit = state
+            .cloud_write_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::internal("云盘写操作闸门已关闭"))?;
         let val = state
             .guangya
             .post_api(
@@ -2049,6 +2452,7 @@ async fn ensure_cloud_dir(state: &AppState, rate: &RateLimiter, parent_id: &str,
                 json!({ "parentId": parent_id, "dirName": name, "failIfNameExist": true }),
             )
             .await?;
+        drop(permit);
         let code = v_i64(&val["code"]);
         let msg = v_str(&val["msg"]);
         if is_rate_limited(code, &msg) {
@@ -2067,7 +2471,7 @@ async fn ensure_cloud_dir(state: &AppState, rate: &RateLimiter, parent_id: &str,
     };
     let code = v_i64(&val["code"]);
     let msg = v_str(&val["msg"]);
-    if code == 0 || code == 159 || msg.eq_ignore_ascii_case("success") {
+    if crate::guangya::api_response_ok(code, &msg) || code == 159 {
         let data = &val["data"];
         let id = first_nonempty(&[
             v_str(&data["fileId"]),
@@ -2269,8 +2673,7 @@ async fn list_dir_names(state: &AppState, rate: &RateLimiter, dir_id: &str) -> R
                         return Err(format!("目录列表限流重试失败：{msg}（code={code}）"));
                     }
                     rate.on_success(BUCKET_LIST).await;
-                    let ok = code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success");
-                    if !ok {
+                    if !crate::guangya::api_response_ok(code, &msg) {
                         return Err(format!("读取目录列表失败：{msg}（code={code}）"));
                     }
                     break json_data_obj(&val);
@@ -2329,24 +2732,37 @@ enum FlashOutcome {
     Failed { detail: String },
 }
 
-/// 光鸭的请求限流响应：code=127 / 429 或提示「操作过于频繁 / 请稍后重试」。
+/// 光鸭的请求限流响应：优先用结构化业务码 127/429，文案仅作无 code 时的兜底。
 fn is_rate_limited(code: i64, msg: &str) -> bool {
-    code == 127 || code == 429 || msg.contains("频繁") || msg.contains("稍后重试")
+    crate::guangya::is_rate_limit_code(code) || msg.contains("频繁") || msg.contains("稍后重试")
 }
 
 /// 上游错误文本是否属于限频（官方文档：HTTP 429 或 HTTP 200 + code=127）。
 fn is_rate_limited_error_text(err: &str) -> bool {
+    if crate::guangya::upstream_error_code(err)
+        .map(crate::guangya::is_rate_limit_code)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    for marker in ["code=", "code "] {
+        if let Some(pos) = err.rfind(marker) {
+            let rest = &err[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(code) = digits.parse::<i64>() {
+                if crate::guangya::is_rate_limit_code(code) {
+                    return true;
+                }
+            }
+        }
+    }
     let low = err.to_lowercase();
-    low.contains("操作过于频繁")
+    low.contains("too many requests")
+        || low.contains("rate limit")
+        || low.contains("http 429")
+        || low.contains("操作过于频繁")
         || low.contains("操作频繁")
         || low.contains("稍后重试")
-        || low.contains("too many requests")
-        || low.contains("rate limit")
-        || low.contains("code=127")
-        || low.contains("code=429")
-        || low.contains("code 127")
-        || low.contains("code 429")
-        || low.contains("http 429")
 }
 
 /// 用一组候选请求体尝试一次秒传令牌调用（MD5 或 GCID）；限流/网络错误自动重试。
@@ -2405,7 +2821,7 @@ async fn attempt_token_once(
                     delete_queue.push(task_id).await;
                     flush_delete_tasks(state, rate, delete_queue, false).await;
                 }
-                if code == 0 || code == 200 || ml.is_empty() || ml == "success" {
+                if crate::guangya::api_response_ok(code, &msg) {
                     let detail = if msg.is_empty() || msg.eq_ignore_ascii_case("success") {
                         "未命中秒传库存".to_string()
                     } else {
@@ -2938,7 +3354,15 @@ async fn copy_file_create(
     let mut rate_hits = 0u64;
     loop {
         rate.acquire(BUCKET_COPY_FILE).await;
-        match state.guangya.post_api(API_COPY_FILE, body.clone()).await {
+        let permit = state
+            .cloud_write_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::internal("云盘写操作闸门已关闭"))?;
+        let copy_res = state.guangya.post_api(API_COPY_FILE, body.clone()).await;
+        drop(permit);
+        match copy_res {
             Ok(val) => {
                 let code = v_i64(&val["code"]);
                 let msg = v_str(&val["msg"]);
@@ -2956,8 +3380,7 @@ async fn copy_file_create(
                     )));
                 }
                 rate.on_success(BUCKET_COPY_FILE).await;
-                let ok = code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success");
-                if !ok {
+                if !crate::guangya::api_response_ok(code, &msg) {
                     return Err(AppError::upstream(format!(
                         "云端复制请求失败：{msg}（code={code}）"
                     )));
@@ -3030,7 +3453,7 @@ async fn wait_copy_task(
                     continue;
                 }
                 rate.on_success(BUCKET_TASK_STATUS).await;
-                if !(code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success")) {
+                if !crate::guangya::api_response_ok(code, &msg) {
                     return Err(AppError::upstream(format!(
                         "查询云端复制任务失败：{msg}（code={code}）"
                     )));
@@ -3363,6 +3786,49 @@ struct ExportFile {
     gcid: String,
 }
 
+async fn write_export_entry(
+    writer: &mut tokio::io::BufWriter<tokio::fs::File>,
+    first: &mut bool,
+    entry: &Value,
+) -> AppResult<()> {
+    let bytes = serde_json::to_vec(entry)?;
+    if !*first {
+        writer
+            .write_all(b",")
+            .await
+            .map_err(|e| AppError::internal(format!("写入导出文件失败：{e}")))?;
+    }
+    *first = false;
+    writer
+        .write_all(&bytes)
+        .await
+        .map_err(|e| AppError::internal(format!("写入导出文件失败：{e}")))?;
+    Ok(())
+}
+
+/// 删除未完成导出的临时文件（成功 rename 后解除武装）。
+struct TmpFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TmpFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> AppResult<()> {
     let job = fetch_job(&state.pool, job_id).await?;
     if job.target_dir_id.trim().is_empty() {
@@ -3370,12 +3836,60 @@ async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> App
     }
     set_job_state(&state.pool, job_id, "running", "正在列举目录…", false).await?;
 
+    let dir_name = job.source_name.trim().trim_matches('/').to_string();
+    let entry_path = |rel: &str| -> String {
+        if dir_name.is_empty() {
+            format!("/{rel}")
+        } else {
+            format!("/{dir_name}/{rel}")
+        }
+    };
+    // 原生光鸭插件导出格式（v1.1.6）：gcid + fileId + parentId + sourceGuangya，路径带前导 "/"
+    let make_entry = |f: &ExportFile, gcid: &str| -> Value {
+        json!({
+            "size": f.size.to_string(),
+            "path": entry_path(&f.rel_path),
+            "gcid": gcid,
+            "fileId": f.file_id,
+            "cid": "",
+            "parentId": f.parent_id,
+            "downloadUrl": "",
+            "sourceGuangya": true,
+        })
+    };
+
+    let cfg = settings::load_strm(&state.pool, &state.crypto_keys).await?;
+    let out_dir = PathBuf::from(&cfg.data_dir).join("exports");
+    tokio::fs::create_dir_all(&out_dir)
+        .await
+        .map_err(|e| AppError::internal(format!("创建导出目录失败：{e}")))?;
+    let file_path = out_dir.join(format!("miaochuan-export-{job_id}.json"));
+    let tmp_path = out_dir.join(format!("miaochuan-export-{job_id}.json.tmp"));
+    let mut tmp_guard = TmpFileGuard::new(tmp_path.clone());
+    let out_file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| AppError::internal(format!("写入导出文件失败：{e}")))?;
+    let mut writer = tokio::io::BufWriter::new(out_file);
+    // 流式写入：条目逐个序列化写入，计数/汇总字段放在 files 之后（JSON 字段顺序无语义差异）。
+    writer
+        .write_all(br#"{"scriptVersion":"1.1.6","scriptAuthor":"Gymedia","files":["#)
+        .await
+        .map_err(|e| AppError::internal(format!("写入导出文件失败：{e}")))?;
+    let mut first_entry = true;
+
     let mut stack: Vec<(String, String)> = vec![(job.target_dir_id.clone(), String::new())];
-    let mut files: Vec<ExportFile> = Vec::new();
     let mut dirs_done: i64 = 0;
+    let mut discovered: i64 = 0;
+    let mut discovered_bytes: i64 = 0;
+    let mut success: i64 = 0;
+    let mut skip: i64 = 0;
+    let mut out_size: i64 = 0;
+    let mut skipped_samples: Vec<Value> = Vec::new();
+    let mut missing: Vec<ExportFile> = Vec::new();
 
     while let Some((dir_id, prefix)) = stack.pop() {
         if ctrl.should_cancel() {
+            drop(writer);
             set_job_state(&state.pool, job_id, "canceled", "已取消", true).await?;
             return Ok(());
         }
@@ -3400,24 +3914,34 @@ async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> App
                 };
                 let gcid_raw = child.gcid.trim().to_ascii_uppercase();
                 let gcid = if is_gcid40(&gcid_raw) { gcid_raw } else { String::new() };
-                files.push(ExportFile {
+                let f = ExportFile {
                     file_id: child.file_id.clone(),
                     parent_id,
                     rel_path: rel,
                     size: child.file_size,
                     gcid,
-                });
+                };
+                discovered += 1;
+                discovered_bytes += f.size;
+                if !f.gcid.is_empty() {
+                    let gcid = f.gcid.clone();
+                    let entry = make_entry(&f, &gcid);
+                    write_export_entry(&mut writer, &mut first_entry, &entry).await?;
+                    success += 1;
+                    out_size += f.size;
+                } else {
+                    missing.push(f);
+                }
             }
         }
         dirs_done += 1;
         if dirs_done % 5 == 0 {
-            let bytes: i64 = files.iter().map(|f| f.size).sum();
-            let msg = format!("正在列举目录：已发现 {} 个文件", files.len());
+            let msg = format!("正在列举目录：已发现 {discovered} 个文件");
             sqlx::query(
                 "UPDATE miaochuan_jobs SET total_files = $1, total_bytes = $2, message = $3, updated_at = now() WHERE id = $4",
             )
-            .bind(files.len() as i64)
-            .bind(bytes)
+            .bind(discovered)
+            .bind(discovered_bytes)
             .bind(&msg)
             .bind(job_id)
             .execute(&state.pool)
@@ -3425,58 +3949,19 @@ async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> App
         }
     }
 
-    let total_files = files.len() as i64;
-    let total_bytes: i64 = files.iter().map(|f| f.size).sum();
-    let dir_name = job.source_name.trim().trim_matches('/').to_string();
     sqlx::query(
         "UPDATE miaochuan_jobs SET total_files = $1, total_bytes = $2, processed = 0, success_count = 0, skip_count = 0, fail_count = 0, message = '正在整理光鸭格式 JSON…', updated_at = now() WHERE id = $3",
     )
-    .bind(total_files)
-    .bind(total_bytes)
+    .bind(discovered)
+    .bind(discovered_bytes)
     .bind(job_id)
     .execute(&state.pool)
     .await?;
 
-    let entry_path = |rel: &str| -> String {
-        if dir_name.is_empty() {
-            format!("/{rel}")
-        } else {
-            format!("/{dir_name}/{rel}")
-        }
-    };
-    let make_entry = |f: &ExportFile, gcid: &str| -> Value {
-        // 原生光鸭插件导出格式（v1.1.6）：gcid + fileId + parentId + sourceGuangya，路径带前导 "/"
-        json!({
-            "size": f.size.to_string(),
-            "path": entry_path(&f.rel_path),
-            "gcid": gcid,
-            "fileId": f.file_id,
-            "cid": "",
-            "parentId": f.parent_id,
-            "downloadUrl": "",
-            "sourceGuangya": true,
-        })
-    };
-
-    let mut entries: Vec<Value> = Vec::with_capacity(files.len());
-    let mut success: i64 = 0;
-    let mut skip: i64 = 0;
-    let mut skipped_samples: Vec<Value> = Vec::new();
-    let mut out_size: i64 = 0;
-    let mut missing: Vec<ExportFile> = Vec::new();
-    // 列表接口已返回 gcid，绝大多数文件无需再调详情接口
-    for f in files {
-        if !f.gcid.is_empty() {
-            success += 1;
-            out_size += f.size;
-            entries.push(make_entry(&f, &f.gcid));
-        } else {
-            missing.push(f);
-        }
-    }
-    // 极少数列表缺少 gcid 的文件回退详情接口补齐
+    // 极少数列表缺少 gcid 的文件回退详情接口补齐（仅这些少量条目驻留内存）
     for chunk in missing.chunks(4) {
         if ctrl.should_cancel() {
+            drop(writer);
             set_job_state(&state.pool, job_id, "canceled", "已取消", true).await?;
             return Ok(());
         }
@@ -3506,9 +3991,10 @@ async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> App
             };
             match gcid_opt {
                 Some(gcid) => {
+                    let entry = make_entry(&f, &gcid);
+                    write_export_entry(&mut writer, &mut first_entry, &entry).await?;
                     success += 1;
                     out_size += f.size;
-                    entries.push(make_entry(&f, &gcid));
                 }
                 None => {
                     skip += 1;
@@ -3545,30 +4031,24 @@ async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> App
         .await;
     }
 
-    let out = json!({
-        "scriptVersion": "1.1.6",
-        "scriptAuthor": "Gymedia",
-        "totalFilesCount": entries.len(),
-        "totalSize": out_size,
-        "formattedTotalSize": format_size(out_size),
-        "files": entries,
-        "sourceTag": "guangya",
-    });
-
-    let cfg = settings::load_strm(&state.pool, &state.crypto_key).await?;
-    let out_dir = PathBuf::from(&cfg.data_dir).join("exports");
-    tokio::fs::create_dir_all(&out_dir)
-        .await
-        .map_err(|e| AppError::internal(format!("创建导出目录失败：{e}")))?;
-    let file_path = out_dir.join(format!("miaochuan-export-{job_id}.json"));
-    let tmp_path = out_dir.join(format!("miaochuan-export-{job_id}.json.tmp"));
-    let data = serde_json::to_vec(&out)?;
-    tokio::fs::write(&tmp_path, &data)
+    let formatted = format_size(out_size);
+    let footer = format!(
+        r#"],"totalFilesCount":{success},"totalSize":{out_size},"formattedTotalSize":{},"sourceTag":"guangya"}}"#,
+        serde_json::to_string(&formatted)?
+    );
+    writer
+        .write_all(footer.as_bytes())
         .await
         .map_err(|e| AppError::internal(format!("写入导出文件失败：{e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| AppError::internal(format!("写入导出文件失败：{e}")))?;
+    drop(writer);
     tokio::fs::rename(&tmp_path, &file_path)
         .await
         .map_err(|e| AppError::internal(format!("保存导出文件失败：{e}")))?;
+    tmp_guard.disarm();
 
     let suggested = format!(
         "{}_秒传.json",
@@ -3576,15 +4056,15 @@ async fn run_export(state: &AppState, job_id: i64, ctrl: Arc<JobControl>) -> App
     );
     let result = json!({
         "format": "guangya",
-        "totalFiles": entries.len(),
+        "totalFiles": success,
         "totalBytes": out_size,
-        "formattedTotalSize": format_size(out_size),
+        "formattedTotalSize": formatted,
         "skipped": skip,
         "skippedSamples": skipped_samples,
         "downloadReady": true,
         "suggestedFileName": suggested,
     });
-    let msg = format!("导出完成：{} 个文件，{}", entries.len(), format_size(out_size));
+    let msg = format!("导出完成：{} 个文件，{}", success, format_size(out_size));
     sqlx::query(
         "UPDATE miaochuan_jobs SET status = 'completed', processed = $1, success_count = $2, skip_count = $3, result = $4, message = $5, finished_at = now(), updated_at = now() WHERE id = $6",
     )
@@ -3763,6 +4243,65 @@ mod tests {
         let path = write_temp_pack(r#"{"foo":1}"#);
         assert!(read_pack_meta(&path).unwrap_err().to_string().contains("files"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fastlink_wrapper_expands_to_standard_json_pack() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        let inner = r#"{"commonPath":"","files":[
+            {"path":"/动漫/剧集/第1集.mkv","size":123,"gcid":"3F4494A751021B8570BB706185E4A407AACEC485"},
+            {"path":"/动漫/剧集/第2集.mkv","size":456,"gcid":"49FCD3EF47C956B0D2BE5931760B48EAE713D0D9"}
+        ]}"#;
+        let payload = format!("动漫_等2个项_2个文件_10.00G_test.gyfast.json\n{inner}");
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&compressed);
+        let wrapper = json!({
+            "format": "guangya-fastlink",
+            "fileName": "动漫_等2个项_2个文件_10.00G_test.gyfast.json",
+            "fileCount": 2,
+            "totalBytes": 579,
+            "link": format!("GYFLCPV2$d{b64}")
+        })
+        .to_string();
+        let wrapper_path = write_temp_pack(&wrapper);
+        let expanded = expand_fastlink_if_needed(&wrapper_path)
+            .unwrap()
+            .expect("fastlink wrapper should expand");
+        let pv = preview_file(&expanded).unwrap();
+        assert_eq!(pv.valid_count, 2);
+        assert_eq!(pv.gcid_count, 2);
+        assert_eq!(pv.total_bytes, 579);
+        assert_eq!(pv.skip_count, 0);
+        let sample = parse_for_sample(&expanded, 10).unwrap();
+        assert_eq!(sample.items.len(), 2);
+        assert_eq!(sample.items[0].rel_path, "动漫/剧集/第1集.mkv");
+        assert_eq!(sample.items[0].gcid, "3F4494A751021B8570BB706185E4A407AACEC485");
+
+        let normal_path = write_temp_pack(r#"{"files":[]}"#);
+        assert!(expand_fastlink_if_needed(&normal_path).unwrap().is_none());
+        let bad_path = write_temp_pack(
+            r#"{"format":"guangya-fastlink","link":"GYFLCPV2$d!!!not-base64!!!"}"#,
+        );
+        assert!(expand_fastlink_if_needed(&bad_path).is_err());
+
+        let _ = std::fs::remove_file(&wrapper_path);
+        let _ = std::fs::remove_file(&expanded);
+        let _ = std::fs::remove_file(&normal_path);
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn pending_upload_cache_stores_and_consumes_once() {
+        let path = write_temp_pack(r#"{"files":[{"path":"/a.mkv","size":1,"gcid":"3F4494A751021B8570BB706185E4A407AACEC485"}]}"#);
+        let id = stash_pending_upload(path.clone());
+        assert!(path.exists());
+        let taken = take_pending_upload(&id).expect("cached upload should be returned once");
+        assert_eq!(taken, path);
+        assert!(take_pending_upload(&id).is_none());
+        let _ = std::fs::remove_file(&taken);
     }
 
     #[test]

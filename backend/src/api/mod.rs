@@ -33,8 +33,12 @@ pub fn router(state: AppState) -> Router {
 
     let protected = Router::new()
         .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/password", post(auth::change_password))
         .route("/api/dashboard", get(media::dashboard))
+        .route("/api/counts", get(media::counts))
         .route("/api/settings", get(settings::get_settings))
+        .route("/api/settings/defaults", get(settings::settings_defaults))
         .route("/api/settings/directories", put(settings::put_directories))
         .route("/api/settings/tmdb", put(settings::put_tmdb))
         .route("/api/settings/tmdb/test", post(settings::test_tmdb))

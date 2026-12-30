@@ -66,9 +66,3 @@ export function workCloudPath(kind?: string | null, category?: string | null, fo
   const parts = [kindRootDir(kind), (category || "").trim(), (folderName || "").trim()].filter(Boolean);
   return parts.join("/");
 }
-
-export const STATUS_LABEL: Record<string, string> = {
-  staged: "中转站",
-  incomplete: "不完整",
-  library: "媒体库",
-};

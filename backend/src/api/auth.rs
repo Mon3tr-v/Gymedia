@@ -1,6 +1,6 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -30,9 +30,19 @@ fn token_from_headers(headers: &HeaderMap) -> Option<String> {
 
 pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Json<Value>> {
     let count = auth::admin_count(&state.pool).await?;
-    let authenticated = token_from_headers(&headers)
+    let authenticated = match token_from_headers(&headers)
         .and_then(|t| auth::verify_token(&state.config.jwt_secret, &t))
-        .is_some();
+    {
+        Some(user) => {
+            let current_version: Option<i32> =
+                sqlx::query_scalar("SELECT token_version FROM admins WHERE id = $1")
+                    .bind(user.id)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            current_version == Some(user.token_version)
+        }
+        None => false,
+    };
     Ok(Json(json!({
         "needsSetup": count == 0,
         "authenticated": authenticated,
@@ -59,7 +69,19 @@ pub async fn login(
     if req.username.trim().is_empty() || req.password.is_empty() {
         return Err(AppError::bad("请输入用户名和密码"));
     }
-    let user = auth::verify_login(&state.pool, &req.username, &req.password).await?;
+    auth::ensure_login_allowed(&req.username)?;
+    let user = match auth::verify_login(&state.pool, &req.username, &req.password).await {
+        Ok(u) => {
+            auth::clear_login_failures(&req.username);
+            u
+        }
+        Err(e) => {
+            if matches!(e, AppError::Unauthorized(_)) {
+                auth::record_login_failure(&req.username);
+            }
+            return Err(e);
+        }
+    };
     let token = auth::issue_token(&state.config.jwt_secret, &user)?;
     Ok(Json(json!({
         "token": token,
@@ -67,6 +89,41 @@ pub async fn login(
     })))
 }
 
-pub async fn me(user: axum::Extension<AuthUser>) -> Json<Value> {
+pub async fn me(Extension(user): Extension<AuthUser>) -> Json<Value> {
     Json(json!({ "id": user.id, "username": user.username }))
+}
+
+pub async fn logout(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> AppResult<Json<Value>> {
+    auth::revoke_all_tokens(&state.pool, user.id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordReq {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Json(req): Json<ChangePasswordReq>,
+) -> AppResult<Json<Value>> {
+    let updated = auth::change_password(
+        &state.pool,
+        user.id,
+        &req.current_password,
+        &req.new_password,
+    )
+    .await?;
+    let token = auth::issue_token(&state.config.jwt_secret, &updated)?;
+    Ok(Json(json!({
+        "ok": true,
+        "token": token,
+        "user": { "id": updated.id, "username": updated.username },
+    })))
 }

@@ -279,7 +279,8 @@ static RE_SPACE_BEFORE_CLOSE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+([\)\]\
 static RE_SPACE_AFTER_OPEN: Lazy<Regex> = Lazy::new(|| Regex::new(r"([\(\[\{（【])\s+").unwrap());
 
 /// Cleans a rendered template result: collapses spaces, drops empty brackets, dangling separators
-/// and (for filenames) characters that are invalid on common filesystems.
+/// and characters that are invalid on common filesystems. Applies to both folder names and filenames
+/// (folder templates could otherwise inject `/`, `..`, control chars etc. into cloud directory names).
 pub fn cleanup(raw: &str, is_filename: bool) -> String {
     let mut s = raw.to_string();
     s = RE_WS.replace_all(&s, " ").to_string();
@@ -294,19 +295,17 @@ pub fn cleanup(raw: &str, is_filename: bool) -> String {
     s = RE_SPACE_AFTER_OPEN.replace_all(&s, "$1").to_string();
     s = s.trim().to_string();
     s = RE_MULTI_DASH.replace_all(&s, " - ").to_string();
-    if is_filename {
-        let mut cleaned = String::with_capacity(s.len());
-        for ch in s.chars() {
-            if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                cleaned.push(' ');
-            } else if (ch as u32) < 0x20 {
-                // drop control characters
-            } else {
-                cleaned.push(ch);
-            }
+    let mut cleaned = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            cleaned.push(' ');
+        } else if (ch as u32) < 0x20 {
+            // drop control characters
+        } else {
+            cleaned.push(ch);
         }
-        s = RE_WS.replace_all(&cleaned, " ").to_string();
     }
+    s = RE_WS.replace_all(&cleaned, " ").to_string();
     // collapse "  -  [ ]" leftovers and trim dangling separators
     s = s.trim().to_string();
     loop {
@@ -319,14 +318,13 @@ pub fn cleanup(raw: &str, is_filename: bool) -> String {
         }
     }
     s = RE_WS.replace_all(&s, " ").trim().to_string();
-    if is_filename {
-        let chars: Vec<char> = s.chars().collect();
-        if chars.len() > 180 {
-            let truncated: String = chars.into_iter().take(180).collect();
-            s = truncated
-                .trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '.')
-                .to_string();
-        }
+    let max_len = if is_filename { 180 } else { 120 };
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > max_len {
+        let truncated: String = chars.into_iter().take(max_len).collect();
+        s = truncated
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '.')
+            .to_string();
     }
     s
 }
@@ -415,5 +413,22 @@ mod tests {
         assert!(validate_template("{title} {season:02}", Scope::Folder).is_ok());
         assert!(validate_template("{title} {title:02}", Scope::File).is_err());
         assert!(validate_template("{title", Scope::File).is_err());
+    }
+
+    #[test]
+    fn folder_names_sanitize_path_separators_and_illegal_chars() {
+        let mut ctx = sample_ctx();
+        ctx.title = "A/B\\C:D*E?F\"G<H>I|J".into();
+        let folder = render("{title}", Scope::Folder, &ctx).unwrap();
+        for ch in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+            assert!(!folder.contains(ch), "folder {folder:?} still contains {ch:?}");
+        }
+        assert_eq!(folder, "A B C D E F G H I J");
+
+        ctx.title = "../..".into();
+        assert_eq!(render("{title}", Scope::Folder, &ctx).unwrap(), "");
+
+        ctx.title = "长".repeat(200);
+        assert_eq!(render("{title}", Scope::Folder, &ctx).unwrap().chars().count(), 120);
     }
 }

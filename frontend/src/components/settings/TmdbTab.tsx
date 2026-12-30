@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { SettingsData, TmdbView } from "@/lib/types";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -50,7 +50,6 @@ export function TmdbTab({
     setHost(t0.proxy.host || "");
     setPort(t0.proxy.port ? String(t0.proxy.port) : "7890");
     setUsername(t0.proxy.username || "");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t0]);
 
   const save = async () => {
@@ -129,7 +128,7 @@ export function TmdbTab({
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-5">
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="tmdb-key">API Key / 读访问令牌</Label>
               <Input
@@ -167,10 +166,14 @@ export function TmdbTab({
           <div className="rounded-2xl border border-white/60 bg-white/40 p-4">
             <div className="flex items-center justify-between">
               <div className="text-sm font-semibold text-slate-900">网络代理</div>
-              <Switch checked={proxyEnabled} onCheckedChange={setProxyEnabled} />
+              <Switch
+                checked={proxyEnabled}
+                onCheckedChange={setProxyEnabled}
+                aria-label="启用网络代理"
+              />
             </div>
             {proxyEnabled && (
-              <div className="mt-4 grid gap-4 md:grid-cols-2">
+              <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label>协议</Label>
                   <Select value={scheme} onValueChange={setScheme}>

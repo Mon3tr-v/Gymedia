@@ -1,8 +1,9 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::crypto::{decrypt_secret, encrypt_secret};
+use crate::crypto::{decrypt_secret, encrypt_secret, CryptoKeys, PREFIX_V1};
 use crate::error::{AppError, AppResult};
 use crate::media::classify::ClassificationSettings;
 
@@ -48,6 +49,7 @@ impl FlowDir {
         self.key()
     }
 
+    #[allow(dead_code)]
     pub fn from_status(status: &str) -> Option<FlowDir> {
         match status {
             "staged" => Some(FlowDir::Staging),
@@ -263,7 +265,8 @@ pub struct StrmSettings {
     pub emby_url: String,
     /// Emby 中看到的数据目录路径（留空 = 与 dataDir 相同）
     pub emby_data_dir: String,
-    /// Emby API Key（加密存储）
+    /// Emby API Key（旧版兼容字段，加密存储）：反代直链/中继已改为只校验调用方自己的 Emby Token，
+    /// 不再使用此 Key 为无 Token 请求查询条目；保留以兼容已有配置与设置 API，可留空。
     pub emby_api_key: String,
 }
 
@@ -429,38 +432,63 @@ pub async fn set_raw(pool: &PgPool, key: &str, value: Value) -> AppResult<()> {
     Ok(())
 }
 
-fn parse_or_default<T: for<'de> Deserialize<'de> + Default>(v: Option<Value>) -> T {
+/// 严格解析已存在的设置 JSON：缺失（None）才使用默认值；已存储但损坏/结构不兼容时返回错误，
+/// 不再静默回退默认值（例如 strm.sources 解析失败回退为空会导致同步误删全部 STRM 与索引）。
+fn parse_setting<T: DeserializeOwned + Default>(v: Option<Value>, key: &str) -> AppResult<T> {
     match v {
-        Some(v) => serde_json::from_value(v).unwrap_or_default(),
-        None => T::default(),
+        Some(v) => serde_json::from_value(v).map_err(|e| {
+            let msg = format!(
+                "设置项 {key} 数据损坏，无法解析（已拒绝静默回退默认值以免误删配置/STRM）：{e}"
+            );
+            tracing::error!("{msg}");
+            AppError::internal(msg)
+        }),
+        None => Ok(T::default()),
     }
 }
 
-pub fn decrypt_tmdb(key: &[u8; 32], tmdb: &mut TmdbSettings) {
-    tmdb.api_key = decrypt_secret(key, &tmdb.api_key);
-    tmdb.proxy.password = decrypt_secret(key, &tmdb.proxy.password);
+fn decrypt_secret_field(keys: &CryptoKeys, stored: &str, label: &str) -> AppResult<String> {
+    decrypt_secret(keys, stored).map_err(|e| {
+        let msg = format!("解密 {label} 失败（请确认 APP_SECRET 未被更改或密文未损坏）：{e}");
+        tracing::error!("{msg}");
+        AppError::internal(msg)
+    })
 }
 
-pub fn encrypt_tmdb(key: &[u8; 32], tmdb: &TmdbSettings) -> TmdbSettings {
+fn encrypt_secret_field(settings_key: &[u8; 32], plain: &str, label: &str) -> AppResult<String> {
+    encrypt_secret(settings_key, plain).map_err(|e| {
+        let msg = format!("加密 {label} 失败：{e}");
+        tracing::error!("{msg}");
+        AppError::internal(msg)
+    })
+}
+
+pub fn decrypt_tmdb(keys: &CryptoKeys, tmdb: &mut TmdbSettings) -> AppResult<()> {
+    tmdb.api_key = decrypt_secret_field(keys, &tmdb.api_key, "TMDB API Key")?;
+    tmdb.proxy.password = decrypt_secret_field(keys, &tmdb.proxy.password, "TMDB 代理密码")?;
+    Ok(())
+}
+
+pub fn encrypt_tmdb(keys: &CryptoKeys, tmdb: &TmdbSettings) -> AppResult<TmdbSettings> {
     let mut out = tmdb.clone();
-    out.api_key = encrypt_secret(key, &tmdb.api_key);
-    out.proxy.password = encrypt_secret(key, &tmdb.proxy.password);
-    out
+    out.api_key = encrypt_secret_field(&keys.settings, &tmdb.api_key, "TMDB API Key")?;
+    out.proxy.password = encrypt_secret_field(&keys.settings, &tmdb.proxy.password, "TMDB 代理密码")?;
+    Ok(out)
 }
 
-pub async fn load_tmdb(pool: &PgPool, key: &[u8; 32]) -> AppResult<TmdbSettings> {
-    let mut tmdb: TmdbSettings = parse_or_default(get_raw(pool, "tmdb").await?);
-    decrypt_tmdb(key, &mut tmdb);
+pub async fn load_tmdb(pool: &PgPool, keys: &CryptoKeys) -> AppResult<TmdbSettings> {
+    let mut tmdb: TmdbSettings = parse_setting(get_raw(pool, "tmdb").await?, "tmdb")?;
+    decrypt_tmdb(keys, &mut tmdb)?;
     Ok(tmdb)
 }
 
-pub async fn save_tmdb(pool: &PgPool, key: &[u8; 32], tmdb: &TmdbSettings) -> AppResult<()> {
-    let enc = encrypt_tmdb(key, tmdb);
+pub async fn save_tmdb(pool: &PgPool, keys: &CryptoKeys, tmdb: &TmdbSettings) -> AppResult<()> {
+    let enc = encrypt_tmdb(keys, tmdb)?;
     set_raw(pool, "tmdb", serde_json::to_value(enc)?).await
 }
 
 pub async fn load_scan(pool: &PgPool) -> AppResult<ScanSettings> {
-    Ok(parse_or_default(get_raw(pool, "scan").await?))
+    parse_setting(get_raw(pool, "scan").await?, "scan")
 }
 
 pub async fn save_scan(pool: &PgPool, scan: &ScanSettings) -> AppResult<()> {
@@ -468,7 +496,7 @@ pub async fn save_scan(pool: &PgPool, scan: &ScanSettings) -> AppResult<()> {
 }
 
 pub async fn load_directories(pool: &PgPool) -> AppResult<Directories> {
-    Ok(parse_or_default(get_raw(pool, "directories").await?))
+    parse_setting(get_raw(pool, "directories").await?, "directories")
 }
 
 pub async fn save_directories(pool: &PgPool, dirs: &Directories) -> AppResult<()> {
@@ -476,7 +504,7 @@ pub async fn save_directories(pool: &PgPool, dirs: &Directories) -> AppResult<()
 }
 
 pub async fn load_naming(pool: &PgPool) -> AppResult<NamingSettings> {
-    Ok(parse_or_default(get_raw(pool, "naming").await?))
+    parse_setting(get_raw(pool, "naming").await?, "naming")
 }
 
 pub async fn save_naming(pool: &PgPool, naming: &NamingSettings) -> AppResult<()> {
@@ -484,16 +512,16 @@ pub async fn save_naming(pool: &PgPool, naming: &NamingSettings) -> AppResult<()
 }
 
 pub async fn load_classification(pool: &PgPool) -> AppResult<ClassificationSettings> {
-    Ok(parse_or_default(get_raw(pool, "classification").await?))
+    parse_setting(get_raw(pool, "classification").await?, "classification")
 }
 
 pub async fn save_classification(pool: &PgPool, cfg: &ClassificationSettings) -> AppResult<()> {
     set_raw(pool, "classification", serde_json::to_value(cfg)?).await
 }
 
-pub async fn load_strm(pool: &PgPool, key: &[u8; 32]) -> AppResult<StrmSettings> {
-    let mut s: StrmSettings = parse_or_default(get_raw(pool, "strm").await?);
-    s.emby_api_key = decrypt_secret(key, &s.emby_api_key);
+pub async fn load_strm(pool: &PgPool, keys: &CryptoKeys) -> AppResult<StrmSettings> {
+    let mut s: StrmSettings = parse_setting(get_raw(pool, "strm").await?, "strm")?;
+    s.emby_api_key = decrypt_secret_field(keys, &s.emby_api_key, "Emby API Key")?;
     s.sync_subtitles = true;
     if s.data_dir.trim().is_empty() {
         s.data_dir = "/data".into();
@@ -501,20 +529,20 @@ pub async fn load_strm(pool: &PgPool, key: &[u8; 32]) -> AppResult<StrmSettings>
     Ok(s)
 }
 
-pub async fn save_strm(pool: &PgPool, key: &[u8; 32], strm: &StrmSettings) -> AppResult<()> {
+pub async fn save_strm(pool: &PgPool, keys: &CryptoKeys, strm: &StrmSettings) -> AppResult<()> {
     let mut enc = strm.clone();
-    enc.emby_api_key = encrypt_secret(key, &strm.emby_api_key);
+    enc.emby_api_key = encrypt_secret_field(&keys.settings, &strm.emby_api_key, "Emby API Key")?;
     set_raw(pool, "strm", serde_json::to_value(enc)?).await
 }
 
-pub async fn load_settings(pool: &PgPool, key: &[u8; 32]) -> AppResult<Settings> {
+pub async fn load_settings(pool: &PgPool, keys: &CryptoKeys) -> AppResult<Settings> {
     Ok(Settings {
-        tmdb: load_tmdb(pool, key).await?,
+        tmdb: load_tmdb(pool, keys).await?,
         scan: load_scan(pool).await?,
         directories: load_directories(pool).await?,
         naming: load_naming(pool).await?,
         classification: load_classification(pool).await?,
-        strm: load_strm(pool, key).await?,
+        strm: load_strm(pool, keys).await?,
     })
 }
 
@@ -529,21 +557,149 @@ pub async fn get_or_create_device_id(pool: &PgPool) -> AppResult<String> {
     Ok(id)
 }
 
-pub async fn load_session(pool: &PgPool, key: &[u8; 32]) -> AppResult<GuangyaSession> {
+pub async fn load_session(pool: &PgPool, keys: &CryptoKeys) -> AppResult<GuangyaSession> {
     let Some(value) = get_raw(pool, "guangya_session").await? else {
         return Ok(GuangyaSession::default());
     };
-    let mut session: GuangyaSession = parse_or_default(Some(value));
-    session.access_token = decrypt_secret(key, &session.access_token);
-    session.refresh_token = decrypt_secret(key, &session.refresh_token);
+    let mut session: GuangyaSession = parse_setting(Some(value), "guangya_session")?;
+    session.access_token = decrypt_secret_field(keys, &session.access_token, "光鸭 accessToken")?;
+    session.refresh_token = decrypt_secret_field(keys, &session.refresh_token, "光鸭 refreshToken")?;
     Ok(session)
 }
 
-pub async fn save_session(pool: &PgPool, key: &[u8; 32], session: &GuangyaSession) -> AppResult<()> {
+pub async fn save_session(
+    pool: &PgPool,
+    keys: &CryptoKeys,
+    session: &GuangyaSession,
+) -> AppResult<()> {
     let mut enc = session.clone();
-    enc.access_token = encrypt_secret(key, &session.access_token);
-    enc.refresh_token = encrypt_secret(key, &session.refresh_token);
+    enc.access_token = encrypt_secret_field(&keys.settings, &session.access_token, "光鸭 accessToken")?;
+    enc.refresh_token = encrypt_secret_field(&keys.settings, &session.refresh_token, "光鸭 refreshToken")?;
     set_raw(pool, "guangya_session", serde_json::to_value(enc)?).await
+}
+
+// ---------- Startup ciphertext migration (enc:v1 -> enc:v2) ----------
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SecretMigrationStats {
+    pub migrated: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub rows_updated: usize,
+}
+
+fn migrate_field_value(
+    row_key: &str,
+    field_label: &str,
+    slot: &mut Value,
+    keys: &CryptoKeys,
+    stats: &mut SecretMigrationStats,
+) {
+    let Some(stored) = slot.as_str() else {
+        stats.skipped += 1;
+        return;
+    };
+    if !stored.starts_with(PREFIX_V1) {
+        stats.skipped += 1;
+        return;
+    }
+    let outcome = decrypt_secret(keys, stored)
+        .and_then(|plain| encrypt_secret(&keys.settings, &plain));
+    match outcome {
+        Ok(v2) => {
+            *slot = Value::String(v2);
+            stats.migrated += 1;
+        }
+        Err(e) => {
+            tracing::error!(
+                "settings secret migration: failed to migrate {row_key}.{field_label}: {e}; leaving stored value unchanged"
+            );
+            stats.failed += 1;
+        }
+    }
+}
+
+/// Converts `enc:v1:` secret fields in one settings row value to `enc:v2:`,
+/// leaving v2/plaintext values and undecryptable ciphertext untouched.
+pub(crate) fn migrate_secret_fields_for_row(
+    row_key: &str,
+    value: &mut Value,
+    keys: &CryptoKeys,
+) -> SecretMigrationStats {
+    let mut stats = SecretMigrationStats::default();
+    let Some(obj) = value.as_object_mut() else {
+        return stats;
+    };
+    match row_key {
+        "tmdb" => {
+            if let Some(slot) = obj.get_mut("apiKey") {
+                migrate_field_value(row_key, "apiKey", slot, keys, &mut stats);
+            }
+            if let Some(proxy) = obj.get_mut("proxy").and_then(Value::as_object_mut) {
+                if let Some(slot) = proxy.get_mut("password") {
+                    migrate_field_value(row_key, "proxy.password", slot, keys, &mut stats);
+                }
+            }
+        }
+        "strm" => {
+            if let Some(slot) = obj.get_mut("embyApiKey") {
+                migrate_field_value(row_key, "embyApiKey", slot, keys, &mut stats);
+            }
+        }
+        "guangya_session" => {
+            if let Some(slot) = obj.get_mut("accessToken") {
+                migrate_field_value(row_key, "accessToken", slot, keys, &mut stats);
+            }
+            if let Some(slot) = obj.get_mut("refreshToken") {
+                migrate_field_value(row_key, "refreshToken", slot, keys, &mut stats);
+            }
+        }
+        _ => {}
+    }
+    stats
+}
+
+/// One-time startup migration that upgrades `enc:v1:` settings secrets to
+/// `enc:v2:` row-by-row in transactions. Failed entries are left untouched.
+pub async fn migrate_settings_secrets(
+    pool: &PgPool,
+    keys: &CryptoKeys,
+) -> AppResult<SecretMigrationStats> {
+    const TARGET_KEYS: [&str; 3] = ["tmdb", "strm", "guangya_session"];
+    let mut total = SecretMigrationStats::default();
+    for row_key in TARGET_KEYS {
+        let mut tx = pool.begin().await?;
+        let row: Option<(Value,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = $1 FOR UPDATE")
+                .bind(row_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((mut value,)) = row else {
+            tx.commit().await?;
+            continue;
+        };
+        let row_stats = migrate_secret_fields_for_row(row_key, &mut value, keys);
+        total.migrated += row_stats.migrated;
+        total.skipped += row_stats.skipped;
+        total.failed += row_stats.failed;
+        if row_stats.migrated > 0 {
+            sqlx::query("UPDATE settings SET value = $1, updated_at = now() WHERE key = $2")
+                .bind(&value)
+                .bind(row_key)
+                .execute(&mut *tx)
+                .await?;
+            total.rows_updated += 1;
+        }
+        tx.commit().await?;
+    }
+    tracing::info!(
+        "settings secret migration complete: migrated={} rows_updated={} skipped={} failed={}",
+        total.migrated,
+        total.rows_updated,
+        total.skipped,
+        total.failed
+    );
+    Ok(total)
 }
 
 
@@ -586,5 +742,120 @@ mod tests {
 
         s.local_font_dir = "C:////".into();
         assert!(normalize_strm_settings(&s).is_err());
+    }
+
+    fn test_keys() -> CryptoKeys {
+        CryptoKeys::derive("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    }
+
+    #[test]
+    fn malformed_settings_return_error_instead_of_silent_default() {
+        let missing: StrmSettings = parse_setting(None, "strm").unwrap();
+        assert!(missing.sources.is_empty());
+        let err = parse_setting::<StrmSettings>(
+            Some(serde_json::json!({ "sources": "not-an-array" })),
+            "strm",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("strm"));
+        assert!(err.to_string().contains("数据损坏"));
+    }
+
+    #[test]
+    fn migration_converts_v1_secrets_to_v2_and_skips_others() {
+        use crate::crypto::{encrypt_secret, encrypt_secret_v1, PREFIX_V2};
+
+        let keys = test_keys();
+        let v1_api = encrypt_secret_v1(&keys.legacy, "tmdb-key").unwrap();
+        let v1_pw = encrypt_secret_v1(&keys.legacy, "proxy-pw").unwrap();
+        let v2_existing = encrypt_secret(&keys.settings, "already-v2").unwrap();
+
+        let mut tmdb = serde_json::json!({
+            "apiKey": v1_api,
+            "language": "zh-CN",
+            "proxy": { "enabled": true, "password": v1_pw }
+        });
+        let stats = migrate_secret_fields_for_row("tmdb", &mut tmdb, &keys);
+        assert_eq!(stats.migrated, 2);
+        assert_eq!(stats.failed, 0);
+        let api = tmdb["apiKey"].as_str().unwrap();
+        let pw = tmdb["proxy"]["password"].as_str().unwrap();
+        assert!(api.starts_with(PREFIX_V2));
+        assert!(pw.starts_with(PREFIX_V2));
+        assert_eq!(decrypt_secret(&keys, api).unwrap(), "tmdb-key");
+        assert_eq!(decrypt_secret(&keys, pw).unwrap(), "proxy-pw");
+        assert_eq!(tmdb["language"], "zh-CN");
+
+        let mut strm = serde_json::json!({ "embyApiKey": v2_existing, "baseUrl": "http://x" });
+        let stats = migrate_secret_fields_for_row("strm", &mut strm, &keys);
+        assert_eq!(stats.migrated, 0);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(strm["embyApiKey"], v2_existing);
+
+        let mut strm_plain = serde_json::json!({ "embyApiKey": "plain-key" });
+        let stats = migrate_secret_fields_for_row("strm", &mut strm_plain, &keys);
+        assert_eq!(stats.migrated, 0);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(strm_plain["embyApiKey"], "plain-key");
+
+        let v1_access = encrypt_secret_v1(&keys.legacy, "access-token").unwrap();
+        let broken_v1 = format!("{}not-valid-base64!!!", crate::crypto::PREFIX_V1);
+        let mut session = serde_json::json!({
+            "accessToken": v1_access,
+            "refreshToken": broken_v1,
+            "expiresAt": 123
+        });
+        let stats = migrate_secret_fields_for_row("guangya_session", &mut session, &keys);
+        assert_eq!(stats.migrated, 1);
+        assert_eq!(stats.failed, 1);
+        let migrated = session["accessToken"].as_str().unwrap();
+        assert!(migrated.starts_with(PREFIX_V2));
+        assert_eq!(decrypt_secret(&keys, migrated).unwrap(), "access-token");
+        assert_eq!(session["refreshToken"], broken_v1);
+        assert_eq!(session["expiresAt"], 123);
+    }
+
+    #[test]
+    fn migration_counts_non_string_fields_as_skipped_and_preserves_them() {
+        let keys = test_keys();
+
+        let mut tmdb = serde_json::json!({
+            "apiKey": null,
+            "proxy": { "password": 12345 }
+        });
+        let stats = migrate_secret_fields_for_row("tmdb", &mut tmdb, &keys);
+        assert_eq!(stats.migrated, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.skipped, 2);
+        assert!(tmdb["apiKey"].is_null());
+        assert_eq!(tmdb["proxy"]["password"], 12345);
+
+        let nested = serde_json::json!({ "nested": true });
+        let mut strm = serde_json::json!({ "embyApiKey": nested.clone() });
+        let stats = migrate_secret_fields_for_row("strm", &mut strm, &keys);
+        assert_eq!(stats.migrated, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(strm["embyApiKey"], nested);
+    }
+
+    #[test]
+    fn migration_leaves_undecryptable_v1_untouched() {
+        use crate::crypto::encrypt_secret_v1;
+
+        let source_keys = test_keys();
+        let wrong_keys = CryptoKeys::derive(
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        );
+        let wrong_key_v1 = encrypt_secret_v1(&source_keys.legacy, "secret").unwrap();
+        let mut value = serde_json::json!({
+            "apiKey": wrong_key_v1,
+            "proxy": { "password": wrong_key_v1 }
+        });
+        let stats = migrate_secret_fields_for_row("tmdb", &mut value, &wrong_keys);
+        assert_eq!(stats.migrated, 0);
+        assert_eq!(stats.failed, 2);
+        assert_eq!(value["apiKey"], wrong_key_v1);
+        assert_eq!(value["proxy"]["password"], wrong_key_v1);
     }
 }

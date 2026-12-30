@@ -39,7 +39,7 @@ pub struct ScanContext {
 
 impl ScanContext {
     pub async fn load(state: &AppState) -> AppResult<Self> {
-        let s = settings::load_settings(&state.pool, &state.crypto_key).await?;
+        let s = settings::load_settings(&state.pool, &state.crypto_keys).await?;
         let tmdb = TmdbClient::new(&s.tmdb)?;
         let min_score = s.scan.min_match_score.clamp(0.0, 1.0);
         let region = s.tmdb.region.clone();
@@ -330,7 +330,7 @@ pub async fn search_tmdb(
     if q.is_empty() {
         return Err(AppError::bad("请输入要搜索的片名或文件名关键词"));
     }
-    let st = settings::load_settings(&state.pool, &state.crypto_key).await?;
+    let st = settings::load_settings(&state.pool, &state.crypto_keys).await?;
     let tmdb = TmdbClient::new(&st.tmdb)?;
     let parsed = ParsedMedia {
         raw: q.to_string(),
@@ -514,12 +514,52 @@ pub async fn get_task(pool: &sqlx::PgPool, id: i64) -> AppResult<TaskRow> {
     row.ok_or_else(|| AppError::not_found(format!("任务 {id} 不存在")))
 }
 
-async fn emit_task(state: &AppState, task_id: i64) {
-    if let Ok(t) = get_task(&state.pool, task_id).await {
-        if let Ok(v) = serde_json::to_value(&t) {
-            publish(state, "task", v).await;
-        }
+async fn publish_task_row(state: &AppState, row: &TaskRow) {
+    if let Ok(v) = serde_json::to_value(row) {
+        publish(state, "task", v).await;
     }
+}
+
+async fn emit_scan_progress(
+    state: &AppState,
+    task_id: i64,
+    processed: i32,
+    succeeded: i32,
+    failed: i32,
+    message: String,
+) -> AppResult<()> {
+    if let Some(t) = sqlx::query_as::<_, TaskRow>(
+        "UPDATE tasks SET processed = $1, succeeded = $2, failed = $3, message = $4 WHERE id = $5 RETURNING *",
+    )
+    .bind(processed)
+    .bind(succeeded)
+    .bind(failed)
+    .bind(message)
+    .bind(task_id)
+    .fetch_optional(&state.pool)
+    .await?
+    {
+        publish_task_row(state, &t).await;
+    }
+    Ok(())
+}
+
+/// 用 `UPDATE ... RETURNING *` 一条 SQL 完成更新并发布 SSE 事件，避免更新后再 SELECT 一次。
+async fn update_task_returning(
+    state: &AppState,
+    sql: &str,
+    binds: &[&str],
+    task_id: i64,
+) -> AppResult<()> {
+    let mut q = sqlx::query_as::<_, TaskRow>(sql);
+    for b in binds {
+        q = q.bind(*b);
+    }
+    let row = q.bind(task_id).fetch_optional(&state.pool).await?;
+    if let Some(t) = row {
+        publish_task_row(state, &t).await;
+    }
+    Ok(())
 }
 
 pub async fn start_scan(state: AppState) -> AppResult<TaskRow> {
@@ -531,11 +571,30 @@ pub async fn start_scan(state: AppState) -> AppResult<TaskRow> {
     if let Some((id,)) = running {
         return Err(AppError::conflict(format!("已有扫描任务正在运行（#{id}）")));
     }
-    let (id,): (i64,) = sqlx::query_as(
+    // 真正的互斥由迁移 0009 的唯一部分索引 tasks_one_running_scan_uniq 保证；
+    // 并发请求同时通过上面的预检查时，后到的 INSERT 会触发唯一冲突并返回 409。
+    let inserted: Result<(i64,), sqlx::Error> = sqlx::query_as(
         "INSERT INTO tasks (kind, status, message) VALUES ('scan', 'running', '准备扫描…') RETURNING id",
     )
     .fetch_one(&state.pool)
-    .await?;
+    .await;
+    let id = match inserted {
+        Ok((id,)) => id,
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            let running_id: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE kind = 'scan' AND status = 'running' ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+            let suffix = running_id
+                .map(|i| format!("（#{i}）"))
+                .unwrap_or_default();
+            return Err(AppError::conflict(format!("已有扫描任务正在运行{suffix}")));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let st = state.clone();
     tokio::spawn(async move {
         run_scan(st, id).await;
@@ -544,25 +603,52 @@ pub async fn start_scan(state: AppState) -> AppResult<TaskRow> {
 }
 
 pub async fn run_scan(state: AppState, task_id: i64) {
-    if let Err(e) = run_scan_inner(&state, task_id).await {
-        let msg = format!("{e}");
-        let _ = sqlx::query(
-            "UPDATE tasks SET status = 'failed', message = $1, finished_at = now() WHERE id = $2",
-        )
-        .bind(&msg)
-        .bind(task_id)
-        .execute(&state.pool)
-        .await;
-        emit_task(&state, task_id).await;
-        log_activity(
-            &state,
-            "error",
-            "scan",
-            &format!("扫描失败：{msg}"),
-            Some(json!({ "taskId": task_id })),
-        )
-        .await;
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    // 与重匹配/确认/删除/忽略/检查更新等所有云盘写操作共享全局串行闸门，避免并发操作同一目录。
+    let gate = state.cloud_write_gate.clone().acquire_owned().await.ok();
+    if let Ok(Some(t)) = sqlx::query_as::<_, TaskRow>(
+        "UPDATE tasks SET message = '正在执行扫描…' WHERE id = $1 AND status = 'running' RETURNING *",
+    )
+    .bind(task_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        publish_task_row(&state, &t).await;
     }
+    // 捕获任务内 panic，避免 tasks 行永久停留在 running 状态。
+    let result = AssertUnwindSafe(run_scan_inner(&state, task_id))
+        .catch_unwind()
+        .await;
+    drop(gate);
+    let err_msg = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e}"),
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!("scan task {task_id} panicked: {detail}");
+            "扫描任务异常中断（内部错误），请查看服务日志后重试".to_string()
+        }
+    };
+    let _ = update_task_returning(
+        &state,
+        "UPDATE tasks SET status = 'failed', message = $1, finished_at = now() WHERE id = $2 RETURNING *",
+        &[err_msg.as_str()],
+        task_id,
+    )
+    .await;
+    log_activity(
+        &state,
+        "error",
+        "scan",
+        &format!("扫描失败：{err_msg}"),
+        Some(json!({ "taskId": task_id })),
+    )
+    .await;
 }
 
 async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
@@ -579,33 +665,57 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
     log_activity(state, "info", "scan", "开始扫描 inbox", Some(json!({ "taskId": task_id }))).await;
     let snap = discover_inbox(state, &ctx.dirs, &ctx.scan).await?;
     let total = snap.videos.len() as i32;
-    sqlx::query("UPDATE tasks SET total = $1, message = $2 WHERE id = $3")
-        .bind(total)
-        .bind(format!("发现 {total} 个视频文件"))
-        .bind(task_id)
-        .execute(&state.pool)
-        .await?;
-    emit_task(state, task_id).await;
+    if let Some(t) = sqlx::query_as::<_, TaskRow>(
+        "UPDATE tasks SET total = $1, message = $2 WHERE id = $3 RETURNING *",
+    )
+    .bind(total)
+    .bind(format!("发现 {total} 个视频文件"))
+    .bind(task_id)
+    .fetch_optional(&state.pool)
+    .await?
+    {
+        publish_task_row(state, &t).await;
+    }
+
+    // 一次批量查询已存在的 media_files，避免扫描时每个文件都查一次数据库。
+    let cloud_ids: Vec<String> = snap.videos.iter().map(|f| f.file_id.clone()).collect();
+    let existing_rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, cloud_file_id, status FROM media_files WHERE cloud_file_id = ANY($1)",
+    )
+    .bind(&cloud_ids)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut existing_map: std::collections::HashMap<String, (i64, String)> = existing_rows
+        .into_iter()
+        .map(|(id, cloud_file_id, status)| (cloud_file_id, (id, status)))
+        .collect();
 
     let mut processed = 0i32;
     let mut succeeded = 0i32;
     let mut failed = 0i32;
+    let mut last_progress_emit: Option<std::time::Instant> = None;
     for file in &snap.videos {
-        let existing: Option<(i64, String)> =
-            sqlx::query_as("SELECT id, status FROM media_files WHERE cloud_file_id = $1")
-                .bind(&file.file_id)
-                .fetch_optional(&state.pool)
-                .await?;
+        let existing = existing_map.get(&file.file_id).cloned();
         let media_id = match existing {
             Some((id, status)) => {
                 if status != "pending" && status != "probing" {
                     processed += 1;
-                    sqlx::query("UPDATE tasks SET processed = $1 WHERE id = $2")
-                        .bind(processed)
-                        .bind(task_id)
-                        .execute(&state.pool)
+                    let due = last_progress_emit
+                        .map(|t| t.elapsed().as_millis() >= 300)
+                        .unwrap_or(true)
+                        || processed == total;
+                    if due {
+                        last_progress_emit = Some(std::time::Instant::now());
+                        emit_scan_progress(
+                            state,
+                            task_id,
+                            processed,
+                            succeeded,
+                            failed,
+                            format!("跳过：{}", file.file_name),
+                        )
                         .await?;
-                    emit_task(state, task_id).await;
+                    }
                     continue;
                 }
                 id
@@ -630,15 +740,10 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
                 .bind(&rel_path)
                 .fetch_one(&state.pool)
                 .await?;
+                existing_map.insert(file.file_id.clone(), (id, "pending".into()));
                 id
             }
         };
-        sqlx::query("UPDATE tasks SET message = $1 WHERE id = $2")
-            .bind(format!("处理中：{}", file.file_name))
-            .bind(task_id)
-            .execute(&state.pool)
-            .await?;
-        emit_task(state, task_id).await;
         let siblings = snap.files_by_parent.get(&file.parent_id).cloned().unwrap_or_default();
         let sib_dirs = snap.dirs_by_parent.get(&file.parent_id).cloned().unwrap_or_default();
         let rel = snap.rel_by_parent.get(&file.parent_id).cloned().unwrap_or_else(|| "/inbox".into());
@@ -658,14 +763,23 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
             }
         }
         processed += 1;
-        sqlx::query("UPDATE tasks SET processed = $1, succeeded = $2, failed = $3 WHERE id = $4")
-            .bind(processed)
-            .bind(succeeded)
-            .bind(failed)
-            .bind(task_id)
-            .execute(&state.pool)
+        // 进度写库/SSE 事件按 300ms 节流，避免扫描大量小文件时产生请求风暴；任务结束与错误路径仍会写入最终状态。
+        let due = last_progress_emit
+            .map(|t| t.elapsed().as_millis() >= 300)
+            .unwrap_or(true)
+            || processed == total;
+        if due {
+            last_progress_emit = Some(std::time::Instant::now());
+            emit_scan_progress(
+                state,
+                task_id,
+                processed,
+                succeeded,
+                failed,
+                format!("已处理：{}", file.file_name),
+            )
             .await?;
-        emit_task(state, task_id).await;
+        }
     }
     let touched = ctx.take_touched_dirs();
     if let Some(inbox) = ctx.dirs.get(FlowDir::Inbox) {
@@ -686,17 +800,19 @@ async fn run_scan_inner(state: &AppState, task_id: i64) -> AppResult<()> {
     let msg = format!(
         "扫描完成：共 {total} 个视频，成功 {succeeded}，失败 {failed}{repair_note}"
     );
-    sqlx::query(
-        "UPDATE tasks SET status = 'success', processed = $1, succeeded = $2, failed = $3, message = $4, finished_at = now() WHERE id = $5",
+    if let Some(t) = sqlx::query_as::<_, TaskRow>(
+        "UPDATE tasks SET status = 'success', processed = $1, succeeded = $2, failed = $3, message = $4, finished_at = now() WHERE id = $5 RETURNING *",
     )
     .bind(processed)
     .bind(succeeded)
     .bind(failed)
     .bind(&msg)
     .bind(task_id)
-    .execute(&state.pool)
-    .await?;
-    emit_task(state, task_id).await;
+    .fetch_optional(&state.pool)
+    .await?
+    {
+        publish_task_row(state, &t).await;
+    }
     log_activity(state, "info", "scan", &msg, Some(json!({ "taskId": task_id }))).await;
     Ok(())
 }
@@ -926,7 +1042,9 @@ struct PlacePlan {
     season: Option<i32>,
     episode: Option<i32>,
     episode_end: Option<i32>,
+    #[allow(dead_code)]
     parsed: Value,
+    #[allow(dead_code)]
     probe: Value,
 }
 
@@ -1582,18 +1700,12 @@ async fn place_and_finish(
     plan: PlacePlan,
 ) -> Result<(), ProcessFail> {
     let media_id = row.id;
-    // Mark items present tentatively so completeness can be evaluated.
-    sqlx::query(
-        "UPDATE work_items SET present = true, media_file_id = $1, updated_at = now() WHERE id = ANY($2)",
-    )
-    .bind(media_id)
-    .bind(&plan.item_ids)
-    .execute(&state.pool)
-    .await?;
 
     let placement: AppResult<()> = async {
         let work = works::get_work(&state.pool, plan.work_id).await?;
-        let stats = works::evaluate_work(&state.pool, plan.work_id).await?;
+        let items = works::get_items(&state.pool, plan.work_id).await?;
+        // 仅在内存中把目标条目标记为 present 来预判完整度，避免云盘操作前先写库/失败后回滚。
+        let stats = works::compute_stats_with_present(&items, &plan.item_ids);
         let desired = if stats.complete {
             FlowDir::Staging
         } else {
@@ -1656,6 +1768,16 @@ async fn place_and_finish(
         }
 
         let target_dir = crate::models::relative_target_dir(&work.kind, &category, &plan.segments);
+        // 云盘移动/改名完成后，所有关键 DB 更新（条目 present、media_files、works、同作品其它文件状态）
+        // 放入同一个事务，避免中途失败留下半更新状态。
+        let mut tx = state.pool.begin().await?;
+        sqlx::query(
+            "UPDATE work_items SET present = true, media_file_id = $1, updated_at = now() WHERE id = ANY($2)",
+        )
+        .bind(media_id)
+        .bind(&plan.item_ids)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE media_files SET status = $1, parent_id = $2, name = $3, renamed_name = $4, target_dir = $5, \
              work_id = $6, work_item_id = $7, tmdb_type = $8, tmdb_id = $9, season_number = $10, episode_number = $11, \
@@ -1674,7 +1796,7 @@ async fn place_and_finish(
         .bind(plan.episode)
         .bind(plan.episode_end)
         .bind(media_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query(
@@ -1685,7 +1807,7 @@ async fn place_and_finish(
         .bind(&plan.segments[0])
         .bind(&category)
         .bind(plan.work_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
         // 作品状态发生变化（如第 N 个文件补齐后 incomplete → staged）时，同步同作品已有媒体文件状态
         if work.status != desired_status {
@@ -1694,9 +1816,10 @@ async fn place_and_finish(
             )
             .bind(desired_status)
             .bind(plan.work_id)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
 
         log_activity(
             state,
@@ -2003,13 +2126,7 @@ async fn place_and_finish(
             Ok(())
         }
         Err(e) => {
-            // Rollback tentative presence
-            let _ = sqlx::query(
-                "UPDATE work_items SET present = false, media_file_id = NULL, updated_at = now() WHERE media_file_id = $1",
-            )
-            .bind(media_id)
-            .execute(&state.pool)
-            .await;
+            // 主 DB 事务已回滚（不会残留 present=true）；清理本次处理新建但没有任何已就绪条目的空作品。
             let present_count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE work_id = $1 AND present = true")
                     .bind(plan.work_id)
@@ -2245,7 +2362,7 @@ pub async fn start_retry_all_failed(state: AppState) -> AppResult<crate::ops::Jo
         Some("retry_all_failed".into()),
         json!({ "count": total }),
     )
-    .await;
+    .await?;
     if created {
         let st = state.clone();
         let jid = job.id.clone();
@@ -2257,8 +2374,8 @@ pub async fn start_retry_all_failed(state: AppState) -> AppResult<crate::ops::Jo
 }
 
 async fn run_retry_all_failed(state: AppState, job_id: String, ids: Vec<i64>) {
-    // 与单条重匹配/重试共用全局串行闸门，整批执行期间不再并发其它重匹配任务
-    let _gate = state.rematch_gate.clone().acquire_owned().await.ok();
+    // 与扫描/确认/删除/单条重匹配等共用全局云盘写串行闸门，整批执行期间不再并发其它云盘写操作
+    let _gate = state.cloud_write_gate.clone().acquire_owned().await.ok();
     let total = ids.len() as i64;
     let mut processed: i64 = 0;
     let mut succeeded: i64 = 0;
@@ -2352,37 +2469,54 @@ async fn run_retry_all_failed(state: AppState, job_id: String, ids: Vec<i64>) {
 /// Detaches a media file from its work before re-matching: releases the work item, deletes the work
 /// when no other files remain, and clears the previous companion records (rebuilt on re-placement).
 async fn detach_from_work(state: &AppState, row: &MediaFileRow) -> AppResult<()> {
-    if let Some(old_work_id) = row.work_id {
-        if works::get_work(&state.pool, old_work_id).await.is_ok() {
+    let mut needs_location_sync = false;
+    let mut old_work_id = None;
+    let mut tx = state.pool.begin().await?;
+    if let Some(work_id) = row.work_id {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM works WHERE id = $1)")
+                .bind(work_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
             sqlx::query(
                 "UPDATE work_items SET present = false, media_file_id = NULL, updated_at = now() WHERE media_file_id = $1",
             )
             .bind(row.id)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
             let remaining: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM work_items WHERE work_id = $1 AND present = true",
             )
-            .bind(old_work_id)
-            .fetch_one(&state.pool)
+            .bind(work_id)
+            .fetch_one(&mut *tx)
             .await
             .unwrap_or(0);
             if remaining == 0 {
                 sqlx::query("DELETE FROM works WHERE id = $1")
-                    .bind(old_work_id)
-                    .execute(&state.pool)
+                    .bind(work_id)
+                    .execute(&mut *tx)
                     .await?;
-                tracing::info!("work {old_work_id} removed after its last file was detached for re-match");
+                tracing::info!(
+                    "work {work_id} removed after its last file was detached for re-match"
+                );
             } else {
-                let _ = works::sync_work_location(state, old_work_id).await;
-                works::emit_work(state, old_work_id).await;
+                needs_location_sync = true;
+                old_work_id = Some(work_id);
             }
         }
     }
     sqlx::query("DELETE FROM companion_files WHERE media_file_id = $1")
         .bind(row.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    if needs_location_sync {
+        if let Some(work_id) = old_work_id {
+            let _ = works::sync_work_location(state, work_id).await;
+            works::emit_work(state, work_id).await;
+        }
+    }
     Ok(())
 }
 

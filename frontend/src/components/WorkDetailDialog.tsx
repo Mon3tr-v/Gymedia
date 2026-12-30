@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Loader2, EyeOff, RotateCcw, AlertTriangle, CheckCircle2, Clock, FileVideo, ListChecks, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
@@ -63,20 +63,23 @@ export function WorkDetailDialog({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [rematchMedia, setRematchMedia] = useState<MediaFile | null>(null);
   const [tab, setTab] = useState<"files" | "items">("files");
+  const loadSeq = useRef(0);
   const { jobs, trackJob } = useJobs();
 
   const load = useCallback(async (silent = false) => {
     if (!workId) return;
+    const seq = ++loadSeq.current;
     if (!silent) setLoading(true);
     try {
       const d = await api<WorkDetail>(`/api/works/${workId}`);
+      if (seq !== loadSeq.current) return;
       setDetail(d);
       // 不完整作品默认先看缺失条目，其余默认先看文件
       if (!silent) setTab(d.status === "incomplete" ? "items" : "files");
     } catch (e: any) {
-      if (!silent) toast.error(e.message || "读取作品详情失败");
+      if (seq === loadSeq.current && !silent) toast.error(e.message || "读取作品详情失败");
     } finally {
-      if (!silent) setLoading(false);
+      if (seq === loadSeq.current && !silent) setLoading(false);
     }
   }, [workId]);
 
@@ -85,10 +88,18 @@ export function WorkDetailDialog({
       setDetail(null);
       load();
     }
+    return () => {
+      loadSeq.current += 1;
+    };
   }, [open, workId, load]);
 
   useAppEvents((ev) => {
     if (!open || !workId) return;
+    if (ev.type === "resync") {
+      load(true);
+      onChanged();
+      return;
+    }
     if (ev.type === "job" && isJobFinal(ev.payload) && ev.payload.meta?.workId === workId) {
       load(true);
       onChanged();
@@ -284,9 +295,9 @@ export function WorkDetailDialog({
                 {detail.needsAttention && detail.attentionNote && (
                   <div className="flex items-start gap-2 rounded-2xl border border-amber-200/80 bg-amber-50/80 px-4 py-3 text-sm text-amber-800">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-medium">TMDB 内容有更新</div>
-                      <div className="text-xs opacity-90">{detail.attentionNote}</div>
+                      <div className="break-words text-xs opacity-90">{detail.attentionNote}</div>
                     </div>
                   </div>
                 )}
@@ -392,7 +403,7 @@ export function WorkDetailDialog({
                                 {items.filter((i) => i.released && !i.ignored).length || 0}
                               </span>
                               {missing.length > 0 && <Badge variant="danger">缺 {missing.length} 集</Badge>}
-                              <div className="ml-auto flex gap-1.5">
+                              <div className="ml-auto flex flex-wrap gap-1.5">
                                 {showSeasonActions && missing.length > 0 && (
                                   <Button
                                     size="sm"
@@ -416,12 +427,12 @@ export function WorkDetailDialog({
                                 )}
                               </div>
                             </div>
-                            <div className="grid gap-1.5">{items.map(renderItem)}</div>
+                            <div className="grid grid-cols-1 gap-1.5">{items.map(renderItem)}</div>
                           </div>
                         );
                       })
                     ) : (
-                      <div className="glass-soft grid gap-1.5 p-3">{detail.items.map(renderItem)}</div>
+                      <div className="glass-soft grid grid-cols-1 gap-1.5 p-3">{detail.items.map(renderItem)}</div>
                     )}
                   </div>
                 )}

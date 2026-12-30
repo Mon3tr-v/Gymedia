@@ -16,6 +16,8 @@ use crate::state::AppState;
 /// 探测用签名下载链接短期缓存：一次 ffprobe 会发起多个 Range 请求，避免每次都调用光鸭签名接口。
 const PROBE_URL_TTL: Duration = Duration::from_secs(300);
 const PROBE_URL_CACHE_MAX: usize = 1024;
+/// 单次探测 Range 上游请求的整体超时（避免 CDN 卡住时探测代理请求永久挂起）。
+const PROBE_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
 
 static PROBE_URL_CACHE: Lazy<Mutex<HashMap<String, (String, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -31,7 +33,18 @@ fn cached_probe_url(file_id: &str) -> Option<String> {
 fn store_probe_url(file_id: &str, url: &str) {
     if let Ok(mut guard) = PROBE_URL_CACHE.lock() {
         if guard.len() >= PROBE_URL_CACHE_MAX {
-            guard.clear();
+            // 先清过期项；仍满时淘汰最旧条目，避免 clear-all 丢弃全部热点 URL。
+            guard.retain(|_, (_, at)| at.elapsed() < PROBE_URL_TTL);
+            while guard.len() >= PROBE_URL_CACHE_MAX {
+                let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest);
+            }
         }
         guard.insert(file_id.to_string(), (url.to_string(), Instant::now()));
     }
@@ -77,7 +90,11 @@ pub async fn probe_stream(
     let mut attempt = 0;
     let resp = loop {
         let url = probe_download_url(&state, &file_id).await?;
-        let mut req = state.guangya.download_client().get(&url);
+        let mut req = state
+            .guangya
+            .download_client()
+            .get(&url)
+            .timeout(PROBE_UPSTREAM_TIMEOUT);
         if let Some(range) = &range {
             req = req.header(header::RANGE, range);
         }

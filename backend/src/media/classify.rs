@@ -21,6 +21,7 @@ pub struct CategoryRule {
 }
 
 impl CategoryRule {
+    #[allow(dead_code)]
     pub fn is_catch_all(&self) -> bool {
         self.genre_ids.trim().is_empty()
             && self.original_language.trim().is_empty()

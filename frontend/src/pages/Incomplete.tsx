@@ -12,9 +12,13 @@ import { WorkCard } from "@/components/WorkCard";
 import { WorkDetailDialog } from "@/components/WorkDetailDialog";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 
+const PAGE_SIZE = 50;
+
 export default function Incomplete() {
   const [items, setItems] = useState<Work[]>([]);
   const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Work | null>(null);
   const [startingRefresh, setStartingRefresh] = useState(false);
@@ -38,22 +42,37 @@ export default function Incomplete() {
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const r = await api<{ items: Work[] }>("/api/works?status=incomplete");
+      const r = await api<{ items: Work[]; total: number }>(
+        `/api/works?status=incomplete&page=${page}&pageSize=${PAGE_SIZE}`,
+      );
       setItems(r.items || []);
+      setTotal(r.total ?? (r.items || []).length);
     } catch (e: any) {
       if (!silent) toast.error(e.message || "加载不完整作品失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page]);
 
   useEffect(() => {
     load();
   }, [load]);
 
+  useEffect(() => {
+    return () => {
+      if (timer.current) window.clearTimeout(timer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!loading && page > 1 && displayItems.length === 0 && total > 0) {
+      setPage((p) => Math.max(1, p - 1));
+    }
+  }, [loading, page, displayItems.length, total]);
+
   useAppEvents((ev) => {
     const jobFinished = ev.type === "job" && isJobFinal(ev.payload);
-    if (ev.type !== "work" && ev.type !== "alert" && !jobFinished) return;
+    if (ev.type !== "work" && ev.type !== "alert" && ev.type !== "resync" && !jobFinished) return;
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => load(true), 400);
   });
@@ -76,8 +95,8 @@ export default function Incomplete() {
   return (
     <div className="space-y-6">
       <Card className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center">
-        <div className="flex-1">
-          <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-base font-semibold text-slate-900">
             <ListChecks className="h-5 w-5 text-amber-500" /> 不完整作品
             <span className="rounded-full bg-amber-100/80 px-2 py-0.5 text-xs font-medium text-amber-700">
               {displayItems.length} 个
@@ -105,7 +124,7 @@ export default function Incomplete() {
           <div className="mt-3 text-sm font-medium text-slate-600">没有不完整的作品</div>
         </Card>
       ) : (
-        <div className="grid gap-6">
+        <div className="grid grid-cols-1 gap-6">
           {displayItems.map((w) => (
             <WorkCard
               key={w.id}
@@ -129,6 +148,25 @@ export default function Incomplete() {
               }
             />
           ))}
+        </div>
+      )}
+
+      {total > PAGE_SIZE && (
+        <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-slate-500">
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+            上一页
+          </Button>
+          <span>
+            第 {page} / {Math.max(1, Math.ceil(total / PAGE_SIZE))} 页 · 共 {total} 个作品
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page >= Math.ceil(total / PAGE_SIZE)}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            下一页
+          </Button>
         </div>
       )}
 

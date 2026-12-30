@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -58,11 +58,23 @@ export function AppShell() {
   const location = useLocation();
   const [counts, setCounts] = useState<DashCounts>({ staged: 0, incomplete: 0, failed: 0 });
   const [mobileOpen, setMobileOpen] = useState(false);
+  const countsTimer = useRef<number | undefined>(undefined);
 
   const refreshCounts = useCallback(() => {
-    api<{ stats: DashCounts }>("/api/dashboard")
+    api<{ stats: DashCounts }>("/api/counts")
       .then((r) => setCounts(r.stats))
       .catch(() => {});
+  }, []);
+
+  const scheduleCountsRefresh = useCallback(() => {
+    if (countsTimer.current) window.clearTimeout(countsTimer.current);
+    countsTimer.current = window.setTimeout(refreshCounts, 500);
+  }, [refreshCounts]);
+
+  useEffect(() => {
+    return () => {
+      if (countsTimer.current) window.clearTimeout(countsTimer.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -89,10 +101,10 @@ export function AppShell() {
   }, [mobileOpen]);
 
   useAppEvents((ev) => {
-    if (ev.type === "work" || ev.type === "task") {
-      refreshCounts();
+    if (ev.type === "work" || ev.type === "task" || ev.type === "resync") {
+      scheduleCountsRefresh();
     } else if (ev.type === "job" && ev.payload?.status && ev.payload.status !== "running") {
-      refreshCounts();
+      scheduleCountsRefresh();
     } else if (ev.type === "alert") {
       toast.warning(ev.payload?.title || "新提醒", { description: ev.payload?.message });
     } else if (ev.type === "notify") {
@@ -112,7 +124,12 @@ export function AppShell() {
     return 0;
   };
 
-  const doLogout = () => {
+  const doLogout = async () => {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {
+      // 即使网络失败也在本地清除登录态
+    }
     logout();
     navigate("/login");
   };
@@ -170,8 +187,10 @@ export function AppShell() {
           <div className="text-[11px] text-slate-500">管理员</div>
         </div>
         <button
+          type="button"
           onClick={doLogout}
           title="退出登录"
+          aria-label="退出登录"
           className="rounded-xl p-2 text-slate-500 transition hover:bg-white hover:text-rose-600"
         >
           <LogOut className="h-4 w-4" />
@@ -226,7 +245,9 @@ export function AppShell() {
               {TITLES[location.pathname] || "Gymedia"}
             </span>
             <button
+              type="button"
               onClick={refreshCounts}
+              aria-label="刷新状态"
               className="glass-pill flex shrink-0 items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-white"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -235,7 +256,7 @@ export function AppShell() {
           </div>
         </header>
 
-        <main className="flex-1 px-4 pb-10 pt-4 sm:px-6 lg:px-8 lg:pt-6">
+        <main className="min-w-0 flex-1 px-4 pb-10 pt-4 sm:px-6 lg:px-8 lg:pt-6">
           <div className="mx-auto w-full max-w-6xl animate-fade-up">
             <Outlet />
           </div>

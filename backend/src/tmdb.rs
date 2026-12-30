@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
+use futures::StreamExt;
 use once_cell::sync::Lazy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,6 @@ pub struct TmdbClient {
     http: reqwest::Client,
     api_key: String,
     language: String,
-    region: String,
 }
 
 pub fn parse_date(s: &Option<String>) -> Option<NaiveDate> {
@@ -33,6 +33,8 @@ pub fn parse_date(s: &Option<String>) -> Option<NaiveDate> {
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const CACHE_MAX_ENTRIES: usize = 4000;
+/// 单张 TMDB 图片的大小上限，防止公开图片代理被用于拉取超大响应占用内存。
+const IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Clone)]
 enum CachedValue {
@@ -65,9 +67,28 @@ fn cache_get(key: &str) -> Option<CachedValue> {
 fn cache_put(key: String, val: CachedValue) {
     if let Ok(mut guard) = TMDB_CACHE.lock() {
         if guard.len() >= CACHE_MAX_ENTRIES {
-            guard.clear();
+            // 先清过期项；仍满时淘汰最旧的约 10% 条目，避免 clear-all 造成热点抖动。
+            guard.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+            if guard.len() >= CACHE_MAX_ENTRIES {
+                let mut ages: Vec<(String, Instant)> = guard
+                    .iter()
+                    .map(|(k, (at, _))| (k.clone(), *at))
+                    .collect();
+                ages.sort_by_key(|(_, at)| *at);
+                let remove_n = (CACHE_MAX_ENTRIES / 10).max(1);
+                for (k, _) in ages.into_iter().take(remove_n) {
+                    guard.remove(&k);
+                }
+            }
         }
         guard.insert(key, (Instant::now(), val));
+    }
+}
+
+/// 清空 TMDB 缓存（切换 API Key/代理/语言等配置后调用，避免旧配置结果继续被复用）。
+pub fn clear_cache() {
+    if let Ok(mut guard) = TMDB_CACHE.lock() {
+        guard.clear();
     }
 }
 
@@ -110,20 +131,7 @@ impl TmdbClient {
             } else {
                 cfg.language.trim().to_string()
             },
-            region: if cfg.region.trim().is_empty() {
-                "CN".into()
-            } else {
-                cfg.region.trim().to_uppercase()
-            },
         })
-    }
-
-    pub fn language(&self) -> &str {
-        &self.language
-    }
-
-    pub fn region(&self) -> &str {
-        &self.region
     }
 
     fn is_bearer(&self) -> bool {
@@ -333,13 +341,26 @@ impl TmdbClient {
                 resp.status()
             )));
         }
+        if let Some(len) = resp.content_length() {
+            if len as usize > IMAGE_MAX_BYTES {
+                return Err(AppError::Upstream("TMDB 图片超过大小上限".into()));
+            }
+        }
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("image/jpeg")
             .to_string();
-        let bytes = resp.bytes().await?.to_vec();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| AppError::Upstream(format!("TMDB 图片下载失败: {e}")))?;
+            if bytes.len().saturating_add(chunk.len()) > IMAGE_MAX_BYTES {
+                return Err(AppError::Upstream("TMDB 图片超过大小上限".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         Ok((content_type, bytes))
     }
 }
@@ -505,6 +526,7 @@ pub struct ReleaseDateEntry {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
 pub struct Genre {
     #[serde(default)]
     pub id: i64,
@@ -513,6 +535,7 @@ pub struct Genre {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
 pub struct ProductionCountry {
     #[serde(default)]
     pub iso_3166_1: String,
@@ -602,6 +625,7 @@ impl MovieDetail {
         parse_date(&self.release_date)
     }
 
+    #[allow(dead_code)]
     pub fn year(&self, region: &str) -> Option<i32> {
         use chrono::Datelike;
         self.regional_release_date(region).map(|d| d.year())
@@ -639,6 +663,7 @@ pub struct CollectionPart {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct SeasonSummary {
     #[serde(default)]
     pub season_number: i32,
@@ -681,6 +706,7 @@ pub struct TvDetail {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct Episode {
     pub id: i64,
     #[serde(default)]
@@ -704,6 +730,7 @@ pub struct SeasonDetail {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct EpisodeGroupSummary {
     #[serde(default)]
     pub id: String,
@@ -726,6 +753,7 @@ struct EpisodeGroupsResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct EpisodeGroupDetail {
     #[serde(default)]
     pub id: String,
@@ -738,6 +766,7 @@ pub struct EpisodeGroupDetail {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct EpisodeGroupSubgroup {
     #[serde(default)]
     pub id: String,
@@ -750,6 +779,7 @@ pub struct EpisodeGroupSubgroup {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct EpisodeGroupEpisode {
     pub id: i64,
     #[serde(default)]

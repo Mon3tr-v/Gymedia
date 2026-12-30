@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Film, Loader2, Search, Tv, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
@@ -25,11 +25,13 @@ import {
  */
 export function RematchDialog({
   media,
+  initialCandidate,
   open,
   onOpenChange,
   onDone,
 }: {
   media: MediaFile | null;
+  initialCandidate?: Candidate | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDone: () => void;
@@ -44,12 +46,23 @@ export function RematchDialog({
   const [results, setResults] = useState<Candidate[]>([]);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const searchSeq = useRef(0);
   const { trackJob } = useJobs();
 
   useEffect(() => {
-    if (!open || !media) return;
-    setTmdbType(media.tmdbType === "tv" ? "tv" : "movie");
-    setTmdbId(media.tmdbId ? String(media.tmdbId) : "");
+    searchSeq.current += 1;
+    if (!open || !media) {
+      setSearching(false);
+      return;
+    }
+    const candidate = initialCandidate || null;
+    const candidateType = candidate
+      ? candidate.tmdbType === "tv"
+        ? "tv"
+        : "movie"
+      : null;
+    setTmdbType(candidateType ?? (media.tmdbType === "tv" ? "tv" : "movie"));
+    setTmdbId(candidate ? String(candidate.tmdbId) : media.tmdbId ? String(media.tmdbId) : "");
     setSeason(
       media.seasonNumber != null
         ? String(media.seasonNumber)
@@ -64,18 +77,26 @@ export function RematchDialog({
           ? String(media.parsed.episode)
           : "",
     );
-    setKeyword(media.parsed?.title || "");
-    setResults([]);
-    setSearched(false);
-    setSelectedKey(null);
+    setKeyword(candidate?.title || media.parsed?.title || "");
+    if (candidate && candidateType) {
+      setResults([candidate]);
+      setSearched(true);
+      setSelectedKey(`${candidateType}-${candidate.tmdbId}`);
+    } else {
+      setResults([]);
+      setSearched(false);
+      setSelectedKey(null);
+    }
     setSearching(false);
     setBusy(false);
-  }, [open, media]);
+  }, [open, media, initialCandidate]);
 
   if (!media) return null;
 
   const switchType = (t: "movie" | "tv") => {
     if (t === tmdbType) return;
+    searchSeq.current += 1;
+    setSearching(false);
     setTmdbType(t);
     setResults([]);
     setSearched(false);
@@ -88,6 +109,7 @@ export function RematchDialog({
       toast.error("请输入片名或文件名关键词");
       return;
     }
+    const seq = ++searchSeq.current;
     setSearching(true);
     setSelectedKey(null);
     try {
@@ -95,14 +117,16 @@ export function RematchDialog({
       const r = await api<{ results: Candidate[] }>(
         `/api/tmdb/search?type=${tmdbType}&query=${encodeURIComponent(q)}${year}`,
       );
+      if (seq !== searchSeq.current) return;
       setResults(r.results || []);
       setSearched(true);
     } catch (e: any) {
+      if (seq !== searchSeq.current) return;
       toast.error(e.message || "TMDB 搜索失败");
       setResults([]);
       setSearched(true);
     } finally {
-      setSearching(false);
+      if (seq === searchSeq.current) setSearching(false);
     }
   };
 
@@ -187,7 +211,7 @@ export function RematchDialog({
           <div className="space-y-2">
             <Label>搜索 TMDB {tmdbType === "tv" ? "剧集" : "电影"}</Label>
             <div className="flex gap-2">
-              <div className="relative flex-1">
+              <div className="relative min-w-0 flex-1">
                 <Search className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-600" />
                 <Input
                   className="pl-9"
@@ -212,7 +236,7 @@ export function RematchDialog({
                 {searching ? (
                   <Loading className="h-24" />
                 ) : results.length > 0 ? (
-                  <div className="grid gap-1.5">
+                  <div className="grid grid-cols-1 gap-1.5">
                     {results.map((c) => {
                       const key = `${c.tmdbType}-${c.tmdbId}`;
                       const active = selectedKey === key;

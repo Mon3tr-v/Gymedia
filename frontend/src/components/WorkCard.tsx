@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, Clock, EyeOff } from "lucide-react";
 import { cn, KIND_LABEL, kindRootDir, workCloudPath } from "@/lib/utils";
 import type { Work } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
-import { Progress } from "@/components/ui/switch";
+import { Progress } from "@/components/ui/progress";
 import { Poster } from "@/components/Poster";
 
 export function WorkCard({
@@ -47,7 +47,7 @@ export function WorkCard({
 
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-start gap-x-2 gap-y-1">
-          <button onClick={onOpen} className="text-left text-base font-semibold text-slate-900 hover:text-indigo-600">
+          <button onClick={onOpen} className="min-w-0 max-w-full break-words text-left text-base font-semibold text-slate-900 hover:text-indigo-600">
             {work.title}
             {work.year ? <span className="ml-1 font-normal text-slate-500">({work.year})</span> : null}
           </button>
@@ -80,7 +80,7 @@ export function WorkCard({
         {work.needsAttention && work.attentionNote && (
           <div className="mt-2 flex items-start gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50/80 px-3 py-2 text-xs text-amber-800">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="line-clamp-2">{work.attentionNote}</span>
+            <span className="line-clamp-2 min-w-0 break-words">{work.attentionNote}</span>
           </div>
         )}
 

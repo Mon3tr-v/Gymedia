@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,17 +14,25 @@ use futures::{SinkExt, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::settings::{self, StrmSettings};
 use crate::state::AppState;
 use crate::strm;
 
+const TARGET_CACHE_TTL_HIT: Duration = Duration::from_secs(600);
+const TARGET_CACHE_TTL_MISS: Duration = Duration::from_secs(30);
+const TARGET_CACHE_MAX: usize = 4096;
+
+/// 条目解析缓存键：`(item_id, SHA-256(client_token) 指纹)`，不同 Token 互相隔离。
+type TargetCacheKey = (i64, String);
+
 #[derive(Clone)]
 pub struct ProxyState {
     pub app: AppState,
     settings_cache: Arc<RwLock<Option<(Instant, StrmSettings)>>>,
-    target_cache: Arc<RwLock<HashMap<i64, (Instant, Option<PlayTarget>)>>>,
+    target_cache: Arc<RwLock<HashMap<TargetCacheKey, (Instant, Option<PlayTarget>)>>>,
     http: reqwest::Client,
 }
 
@@ -36,9 +45,11 @@ pub struct PlayTarget {
 
 impl ProxyState {
     pub fn new(app: AppState) -> Self {
+        // 上游客户端：连接超时 + 读空闲超时（不限制活跃流式响应的总时长），避免上游卡死。
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(120))
             .no_proxy()
             .http1_only()
             .build()
@@ -60,7 +71,7 @@ impl ProxyState {
                 }
             }
         }
-        let s = settings::load_strm(&self.app.pool, &self.app.crypto_key).await.ok()?;
+        let s = settings::load_strm(&self.app.pool, &self.app.crypto_keys).await.ok()?;
         *self.settings_cache.write().await = Some((Instant::now(), s.clone()));
         Some(s)
     }
@@ -98,6 +109,10 @@ async fn ws_handler(
     let Some(ws_url) = build_ws_url(&cfg.emby_url, pq) else {
         return text_response(StatusCode::BAD_REQUEST, "invalid emby url");
     };
+    // 限制客户端 WebSocket 帧/消息大小，避免恶意大消息占用内存。
+    let ws = ws
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES);
     match tokio_tungstenite::connect_async(ws_url.as_str()).await {
         Ok((upstream, _)) => ws.on_upgrade(move |client| bridge_ws(client, upstream)),
         Err(e) => {
@@ -106,6 +121,10 @@ async fn ws_handler(
         }
     }
 }
+
+const WS_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn build_ws_url(emby_url: &str, path_and_query: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(emby_url.trim()).ok()?;
@@ -132,7 +151,11 @@ async fn bridge_ws(
     let (mut u_tx, mut u_rx) = upstream.split();
 
     let c2u = async {
-        while let Some(Ok(msg)) = c_rx.next().await {
+        loop {
+            let msg = match tokio::time::timeout(WS_IDLE_TIMEOUT, c_rx.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                _ => break,
+            };
             match msg {
                 AxMessage::Text(t) => {
                     if u_tx
@@ -173,7 +196,11 @@ async fn bridge_ws(
     };
 
     let u2c = async {
-        while let Some(Ok(msg)) = u_rx.next().await {
+        loop {
+            let msg = match tokio::time::timeout(WS_IDLE_TIMEOUT, u_rx.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                _ => break,
+            };
             match msg {
                 tokio_tungstenite::tungstenite::Message::Text(t) => {
                     if c_tx.send(AxMessage::Text(t.to_string().into())).await.is_err() {
@@ -224,33 +251,41 @@ async fn proxy_http(State(st): State<ProxyState>, req: Request) -> Response {
     let uri = req.uri().clone();
     let headers = req.headers().clone();
 
-    // 播放网关：STRM 内的 /playgy 地址经 API 响应改写为本反代地址后，由这里校验签名并 302 到网盘直链。
+    // 播放网关：STRM 内的 /playgy 地址经 API 响应改写为本反代地址后，由这里校验签名与 exp 并 302 到网盘直链。
     if (method == Method::GET || method == Method::HEAD) && uri.path().starts_with("/playgy/") {
-        let sig = query_param(uri.query().unwrap_or(""), "sig").unwrap_or_default();
+        let query = uri.query().unwrap_or("");
+        let sig = query_param(query, "sig").unwrap_or_default();
+        let exp = query_param(query, "exp").and_then(|v| v.trim().parse::<i64>().ok());
         if let Some((file_id, size)) = strm::parse_playgy_path(uri.path()) {
-            return strm::playgy_response(&st.app, &file_id, size, &sig).await;
+            return strm::playgy_response(&st.app, &file_id, size, &sig, exp).await;
         }
         return text_response(StatusCode::FORBIDDEN, "invalid playgy url");
     }
 
     // Direct media request for our STRM files → 302 to cloud CDN (or relay for browser clients).
+    // 只对携带调用方自己的 Emby Token、且用该 Token 能通过 Emby 查询到条目的请求做加速；
+    // 不使用服务端配置的 embyApiKey 为无 Token 请求查条目，避免绕过 Emby 鉴权。
+    // 无 Token / Token 无效或无权限时不拦截，原样透传 Emby（由 Emby 返回 401/403）。
     if (method == Method::GET || method == Method::HEAD) && is_direct_media_request(uri.path(), uri.query().unwrap_or("")) {
         if let Some(item_id) = extract_item_id(uri.path()) {
-            let fallback_key = client_api_key(uri.query(), &headers);
-            if let Some(target) = resolve_target(&st, &cfg, item_id, fallback_key.as_deref()).await {
-                let is_browser = headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(is_browser_ua)
-                    .unwrap_or(false);
-                if is_browser {
-                    tracing::info!("emby proxy: relay stream item {item_id} (browser)");
-                    return relay_media(&st, &target, &headers).await;
+            if let Some(client_token) = client_api_key(uri.query(), &headers) {
+                if let Some(target) = resolve_target(&st, &cfg, item_id, &client_token).await {
+                    let is_browser = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(is_browser_ua)
+                        .unwrap_or(false);
+                    if is_browser {
+                        tracing::info!("emby proxy: relay stream item {item_id} (browser)");
+                        return relay_media(&st, &target, &headers).await;
+                    }
+                    tracing::info!("emby proxy: 302 direct stream item {item_id}");
+                    return redirect_media(&st, &target).await;
                 }
-                tracing::info!("emby proxy: 302 direct stream item {item_id}");
-                return redirect_media(&st, &target).await;
+                tracing::debug!("emby proxy: no play target for item {item_id} with client token, forwarding");
+            } else {
+                tracing::debug!("emby proxy: direct media request for item {item_id} has no Emby token, forwarding");
             }
-            tracing::debug!("emby proxy: no play target for item {item_id}, forwarding");
         }
     }
 
@@ -288,24 +323,75 @@ fn extract_item_id(path: &str) -> Option<i64> {
     MEDIA_PATH_RE.captures(path)?.get(1)?.as_str().parse::<i64>().ok()
 }
 
+/// 提取调用方自己的 Emby Token：
+/// 1) `X-Emby-Token` / `X-MediaBrowser-Token` 头；
+/// 2) `X-Emby-Authorization` / `Authorization` 头的 `MediaBrowser ..., Token="..."`；
+/// 3) query 的 `api_key`（Emby 客户端常用）或 `X-Emby-Token`。
 fn client_api_key(query: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    // 仅使用调用方请求自带的 Emby Token；不读取配置中的服务端 embyApiKey 注入身份。
     for name in ["x-emby-token", "x-mediabrowser-token"] {
         if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            if !v.trim().is_empty() {
-                return Some(v.trim().to_string());
+            let token = v.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    for name in ["x-emby-authorization", header::AUTHORIZATION.as_str()] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            if let Some(token) = parse_authorization_token(v) {
+                return Some(token);
             }
         }
     }
     if let Some(q) = query {
         for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k.eq_ignore_ascii_case("api_key") && !v.trim().is_empty() {
-                    return Some(urlencoding::decode(v).map(|s| s.to_string()).unwrap_or_else(|_| v.to_string()));
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if (k.eq_ignore_ascii_case("api_key") || k.eq_ignore_ascii_case("x-emby-token"))
+                && !v.trim().is_empty()
+            {
+                let decoded = urlencoding::decode(v)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| v.to_string());
+                let token = decoded.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
                 }
             }
         }
     }
     None
+}
+
+/// 解析 Emby 的 `MediaBrowser Client="...", Device="...", Token="..."` 授权头。
+fn parse_authorization_token(value: &str) -> Option<String> {
+    for part in value.split(',') {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        // 容忍 `MediaBrowser Token="..."` 这种首个参数前带协议名前缀的写法。
+        let key = key.split_whitespace().last().unwrap_or("");
+        if key.eq_ignore_ascii_case("token") {
+            let token = val.trim().trim_matches('"').trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn token_fingerprint(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+fn target_cache_key(item_id: i64, token: &str) -> TargetCacheKey {
+    (item_id, token_fingerprint(token))
 }
 
 fn is_browser_ua(ua: &str) -> bool {
@@ -318,26 +404,51 @@ async fn resolve_target(
     st: &ProxyState,
     cfg: &StrmSettings,
     item_id: i64,
-    fallback_key: Option<&str>,
+    client_token: &str,
 ) -> Option<PlayTarget> {
+    let key = target_cache_key(item_id, client_token);
     {
         let guard = st.target_cache.read().await;
-        if let Some((at, cached)) = guard.get(&item_id) {
+        if let Some((at, cached)) = guard.get(&key) {
             let ttl = if cached.is_some() {
-                Duration::from_secs(600)
+                TARGET_CACHE_TTL_HIT
             } else {
-                Duration::from_secs(30)
+                TARGET_CACHE_TTL_MISS
             };
             if at.elapsed() < ttl {
                 return cached.clone();
             }
         }
     }
-    let found = lookup_target(st, cfg, item_id, fallback_key).await;
-    st.target_cache
-        .write()
-        .await
-        .insert(item_id, (Instant::now(), found.clone()));
+    let found = lookup_target(st, cfg, item_id, client_token).await;
+    {
+        let mut guard = st.target_cache.write().await;
+        if guard.len() >= TARGET_CACHE_MAX {
+            let now = Instant::now();
+            guard.retain(|_, (at, cached)| {
+                let ttl = if cached.is_some() {
+                    TARGET_CACHE_TTL_HIT
+                } else {
+                    TARGET_CACHE_TTL_MISS
+                };
+                now.saturating_duration_since(*at) < ttl
+            });
+            if guard.len() >= TARGET_CACHE_MAX {
+                // 先按各自 TTL 清过期项；仍满时淘汰最旧条目，避免 clear-all 丢掉全部热点缓存。
+                while guard.len() >= TARGET_CACHE_MAX {
+                    let Some(oldest) = guard
+                        .iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        guard.insert(key, (Instant::now(), found.clone()));
+    }
     found
 }
 
@@ -345,15 +456,12 @@ async fn lookup_target(
     st: &ProxyState,
     cfg: &StrmSettings,
     item_id: i64,
-    fallback_key: Option<&str>,
+    client_token: &str,
 ) -> Option<PlayTarget> {
-    let api_key = if !cfg.emby_api_key.trim().is_empty() {
-        cfg.emby_api_key.trim().to_string()
-    } else {
-        fallback_key?.to_string()
-    };
+    // 只用调用方自己的 Emby Token 查询条目：既验证身份，也遵循 Emby 自身的媒体库访问权限。
+    // 不再使用服务端 embyApiKey 兜底，否则无 Token 请求可绕过 Emby 鉴权获取直链。
     let base = cfg.emby_url.trim_end_matches('/');
-    let key = urlencoding::encode(&api_key);
+    let key = urlencoding::encode(client_token);
     let mut item_json: Option<Value> = None;
     // Emby 4.10 removed `GET /Items/{id}` (404). `GET /Items?Ids=` works on both old and new versions;
     // the singular endpoint is kept as a fallback for older servers.
@@ -362,28 +470,51 @@ async fn lookup_target(
         format!("{base}/Items/{item_id}?Fields=Path,MediaSources&api_key={key}"),
     ];
     for url in lookup_urls {
-        if let Ok(resp) = st.http.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    let item = if v.get("Items").is_some() {
-                        v.get("Items").and_then(Value::as_array).and_then(|a| a.first().cloned())
-                    } else if v.get("Id").is_some() {
-                        Some(v)
-                    } else {
-                        None
-                    };
-                    if let Some(item) = item {
-                        item_json = Some(item);
-                        break;
-                    }
-                }
-            }
+        let resp = match st
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            tracing::debug!(
+                "emby proxy: item {item_id} lookup unauthorized ({})",
+                resp.status()
+            );
+            return None;
+        }
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(v) = resp.json::<Value>().await else {
+            continue;
+        };
+        let item = if v.get("Items").is_some() {
+            v.get("Items")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first().cloned())
+        } else if v.get("Id").is_some() {
+            Some(v)
+        } else {
+            None
+        };
+        if let Some(item) = item {
+            item_json = Some(item);
+            break;
         }
     }
     let Some(v) = item_json else {
         tracing::debug!("emby proxy: item {item_id} lookup returned no item");
         return None;
     };
+    extract_play_target(cfg, &candidates_from_item(&v)).await
+}
+
+fn candidates_from_item(v: &Value) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     if let Some(s) = v.get("Path").and_then(Value::as_str) {
         candidates.push(s.to_string());
@@ -397,12 +528,16 @@ async fn lookup_target(
             }
         }
     }
+    candidates
+}
+
+async fn extract_play_target(cfg: &StrmSettings, candidates: &[String]) -> Option<PlayTarget> {
     for cand in candidates {
-        if let Some((file_id, size)) = strm::parse_play_target_from_str(&cand) {
+        if let Some((file_id, size)) = strm::parse_play_target_from_str(cand) {
             return Some(PlayTarget { file_id, size });
         }
         if cand.to_lowercase().ends_with(".strm") {
-            if let Some(t) = read_strm_target(cfg, &cand).await {
+            if let Some(t) = read_strm_target(cfg, cand).await {
                 return Some(t);
             }
         }
@@ -427,7 +562,13 @@ async fn read_strm_target(cfg: &StrmSettings, emby_path: &str) -> Option<PlayTar
         // Last resort: map anything under a `strm` directory to the configured local STRM root.
         normalized.find("/strm/").map(|idx| normalized[idx + "/strm/".len()..].to_string())
     })?;
-    let local_path = format!("{local_root}{rel}");
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".strm") {
+        return None;
+    }
+    // 仅允许读取本地数据目录 `<dataDir>/strm/` 内的 .strm 文件，拒绝 `..`/绝对路径等越界路径。
+    let root = PathBuf::from(data_dir_local).join("strm");
+    let local_path = strm::safe_join(&root, rel)?;
     let content = tokio::fs::read_to_string(&local_path).await.ok()?;
     let (file_id, size) = strm::parse_play_target_from_str(content.trim())?;
     Some(PlayTarget { file_id, size })
@@ -630,11 +771,15 @@ async fn forward_http(
         out_headers.append(name.clone(), value.clone());
     }
     if buffer_json {
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
+        let bytes = match tokio::time::timeout(Duration::from_secs(60), resp.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
                 tracing::warn!("emby proxy upstream body error: {e}");
                 return text_response(StatusCode::BAD_GATEWAY, "emby upstream body error");
+            }
+            Err(_) => {
+                tracing::warn!("emby proxy upstream JSON body timed out");
+                return text_response(StatusCode::GATEWAY_TIMEOUT, "emby upstream body timeout");
             }
         };
         let out_bytes = match (std::str::from_utf8(&bytes), proxy_base.as_deref()) {
@@ -749,5 +894,126 @@ mod tests {
             Some("aa55bd")
         );
         assert_eq!(query_param("x=1", "sig"), None);
+    }
+
+    #[test]
+    fn client_token_extraction_from_headers_authorization_and_query() {
+        let empty = HeaderMap::new();
+        assert_eq!(client_api_key(Some("api_key=from-query"), &empty).as_deref(), Some("from-query"));
+        assert_eq!(client_api_key(Some("api_key=a%2Bb%3D"), &empty).as_deref(), Some("a+b="));
+        assert_eq!(client_api_key(Some("api_key="), &empty), None);
+        assert_eq!(client_api_key(Some("x-emby-token=qtoken"), &empty).as_deref(), Some("qtoken"));
+        assert_eq!(client_api_key(None, &empty), None);
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-emby-authorization",
+            HeaderValue::from_static(r#"MediaBrowser Client="Emby Web", Device="Chrome", DeviceId="d1", Version="4.8", Token="hdr-auth-token""#),
+        );
+        assert_eq!(client_api_key(None, &h).as_deref(), Some("hdr-auth-token"));
+
+        h.insert("x-emby-token", HeaderValue::from_static("  direct-token  "));
+        assert_eq!(client_api_key(Some("api_key=from-query"), &h).as_deref(), Some("direct-token"));
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static(r#"MediaBrowser Token="bearer-style-token""#),
+        );
+        assert_eq!(client_api_key(None, &h2).as_deref(), Some("bearer-style-token"));
+
+        let mut h3 = HeaderMap::new();
+        h3.insert("x-mediabrowser-token", HeaderValue::from_static("mb-token"));
+        assert_eq!(client_api_key(None, &h3).as_deref(), Some("mb-token"));
+    }
+
+    #[test]
+    fn target_cache_key_isolates_item_and_token_without_storing_raw_token() {
+        let a = target_cache_key(7, "token-a");
+        let a_again = target_cache_key(7, "token-a");
+        let b = target_cache_key(7, "token-b");
+        let other_item = target_cache_key(8, "token-a");
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
+        assert_ne!(a, other_item);
+        assert!(!a.1.contains("token-a"));
+        assert_eq!(a.1.len(), 32);
+    }
+
+    #[test]
+    fn candidates_from_item_includes_path_and_media_sources() {
+        let item = serde_json::json!({
+            "Path": "/data/strm/Show/ep.strm",
+            "MediaSources": [
+                {"Path": "http://host:3000/playgy/123/456/a.mkv?sig=x", "DirectStreamUrl": "/videos/8/original.mkv"},
+                {"Path": "/data/strm/Show/other.strm"}
+            ]
+        });
+        let candidates = candidates_from_item(&item);
+        assert_eq!(
+            candidates,
+            vec![
+                "/data/strm/Show/ep.strm".to_string(),
+                "http://host:3000/playgy/123/456/a.mkv?sig=x".to_string(),
+                "/videos/8/original.mkv".to_string(),
+                "/data/strm/Show/other.strm".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_strm_target_maps_strm_and_rejects_path_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "gymedia-emby-proxy-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let show_dir = base.join("strm").join("Show");
+        tokio::fs::create_dir_all(&show_dir).await.unwrap();
+        tokio::fs::write(
+            show_dir.join("ep.strm"),
+            "http://host:3000/playgy/fid123/456/ep.mkv?sig=deadbeef",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            base.join("secret.strm"),
+            "http://host:3000/playgy/evil/1/secret.mkv?sig=deadbeef",
+        )
+        .await
+        .unwrap();
+        let data_dir = base.to_string_lossy().replace('\\', "/");
+        let cfg = StrmSettings {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+
+        let valid = format!("{data_dir}/strm/Show/ep.strm");
+        let t = read_strm_target(&cfg, &valid).await.unwrap();
+        assert_eq!(t.file_id, "fid123");
+        assert_eq!(t.size, 456);
+
+        // Windows 分隔符路径同样可按 `/strm/` 后缀映射。
+        let win_path = valid.replace('/', "\\");
+        let t = read_strm_target(&cfg, &win_path).await.unwrap();
+        assert_eq!(t.file_id, "fid123");
+
+        // Emby 挂载路径与本地 dataDir 不同的前缀映射。
+        let cfg_mapped = StrmSettings {
+            data_dir: data_dir.clone(),
+            emby_data_dir: format!("{data_dir}/emby-mount"),
+            ..Default::default()
+        };
+        let mapped = format!("{data_dir}/emby-mount/strm/Show/ep.strm");
+        let t = read_strm_target(&cfg_mapped, &mapped).await.unwrap();
+        assert_eq!(t.file_id, "fid123");
+
+        // 任何 `..` 越界路径都必须拒绝（即使目标 .strm 文件真实存在）。
+        assert!(read_strm_target(&cfg, &format!("{data_dir}/strm/../secret.strm")).await.is_none());
+        assert!(read_strm_target(&cfg, &format!("{data_dir}/strm/Show/../../secret.strm")).await.is_none());
+        assert!(read_strm_target(&cfg_mapped, &format!("{data_dir}/emby-mount/strm/../secret.strm")).await.is_none());
+        assert!(read_strm_target(&cfg, &format!("{data_dir}/strm/Show/not-strm.txt")).await.is_none());
+        assert!(read_strm_target(&cfg, "/etc/passwd").await.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
     }
 }

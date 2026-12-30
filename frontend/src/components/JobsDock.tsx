@@ -15,7 +15,7 @@ export function JobsDock() {
   if (jobs.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex w-[min(360px,calc(100vw-2.5rem))] flex-col gap-2 sm:bottom-6 sm:right-6">
+    <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex max-h-[70vh] w-[min(360px,calc(100vw-2.5rem))] flex-col gap-2 overflow-y-auto sm:bottom-6 sm:right-6">
       {jobs.map((job) => {
         const running = job.status === "running";
         const pct = jobPercent(job);

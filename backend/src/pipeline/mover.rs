@@ -66,20 +66,33 @@ impl DirCache {
 
     fn put(&self, parent_id: &str, name: &str, id: &str) {
         if let Ok(mut guard) = self.map.lock() {
+            let now = Instant::now();
             if guard.len() >= 20_000 {
-                guard.clear();
+                // 先清过期项；仍满时淘汰最早到期的条目而不是 clear 全部缓存。
+                guard.retain(|_, v| v.expires_at > now);
+                while guard.len() >= 20_000 {
+                    let Some(oldest) = guard
+                        .iter()
+                        .min_by_key(|(_, v)| v.expires_at)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    guard.remove(&oldest);
+                }
             }
             guard.insert(
                 Self::key(parent_id, name),
                 CachedDir {
                     id: id.to_string(),
-                    expires_at: Instant::now() + self.ttl,
+                    expires_at: now + self.ttl,
                 },
             );
         }
     }
 
     /// 目录被移动/删除后移除其缓存映射，防止后续任务拿到失效目录 id。
+    #[allow(dead_code)]
     pub fn invalidate_id(&self, id: &str) {
         if id.trim().is_empty() {
             return;
@@ -133,16 +146,6 @@ async fn lookup_child_dir(
         }
     }
     Ok(found)
-}
-
-/// Ensures every folder segment below `base_id` exists (creating missing ones, case-insensitive lookup).
-/// Returns the id of the top-most segment folder (first segment) and the leaf folder.
-pub async fn ensure_folder_path(
-    g: &GuangyaManager,
-    base_id: &str,
-    segments: &[String],
-) -> AppResult<EnsuredPath> {
-    ensure_folder_path_cached(g, base_id, segments, None).await
 }
 
 pub async fn ensure_folder_path_cached(

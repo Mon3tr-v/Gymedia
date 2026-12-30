@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { Cloud, FolderCog, Globe2, Braces, Loader2, SlidersHorizontal, Tags, PlayCircle } from "lucide-react";
+import { Cloud, FolderCog, Globe2, Braces, SlidersHorizontal, Tags, PlayCircle } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { SettingsData } from "@/lib/types";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Loading } from "@/components/Loading";
 import { CloudTab } from "@/components/settings/CloudTab";
 import { DirsTab } from "@/components/settings/DirsTab";
@@ -67,25 +67,25 @@ export default function SettingsPage() {
         </TabsTrigger>
       </TabsList>
 
-      <TabsContent value="cloud">
+      <TabsContent value="cloud" forceMount>
         <CloudTab guangya={settings.guangya} onChanged={(g) => applySaved({ guangya: g })} />
       </TabsContent>
-      <TabsContent value="dirs">
+      <TabsContent value="dirs" forceMount>
         <DirsTab settings={settings} onSaved={applySaved} />
       </TabsContent>
-      <TabsContent value="tmdb">
+      <TabsContent value="tmdb" forceMount>
         <TmdbTab settings={settings} onSaved={applySaved} />
       </TabsContent>
-      <TabsContent value="naming">
+      <TabsContent value="naming" forceMount>
         <NamingTab settings={settings} onSaved={applySaved} />
       </TabsContent>
-      <TabsContent value="classification">
+      <TabsContent value="classification" forceMount>
         <ClassificationTab settings={settings} onSaved={applySaved} />
       </TabsContent>
-      <TabsContent value="strm">
+      <TabsContent value="strm" forceMount>
         <StrmTab settings={settings} onSaved={applySaved} />
       </TabsContent>
-      <TabsContent value="scan">
+      <TabsContent value="scan" forceMount>
         <ScanTab settings={settings} onSaved={applySaved} />
       </TabsContent>
     </Tabs>

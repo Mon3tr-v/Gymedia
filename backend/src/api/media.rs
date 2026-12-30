@@ -15,19 +15,36 @@ use crate::settings;
 use crate::state::AppState;
 use crate::tmdb::TmdbClient;
 
+async fn load_counts(pool: &sqlx::PgPool) -> AppResult<Value> {
+    let row: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT \
+         (SELECT COUNT(*) FROM works WHERE status = 'staged'), \
+         (SELECT COUNT(*) FROM works WHERE status = 'incomplete'), \
+         (SELECT COUNT(*) FROM works WHERE status = 'library'), \
+         (SELECT COUNT(*) FROM media_files WHERE status = 'failed')",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(json!({
+        "staged": row.0,
+        "incomplete": row.1,
+        "library": row.2,
+        "failed": row.3,
+    }))
+}
+
+/// Lightweight counts for the global sidebar badges (avoids fetching full dashboard data on every SSE event).
+pub async fn counts(State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let stats = load_counts(&state.pool).await?;
+    Ok(Json(json!({ "stats": stats })))
+}
+
 pub async fn dashboard(State(state): State<AppState>) -> AppResult<Json<Value>> {
-    let staged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM works WHERE status = 'staged'")
-        .fetch_one(&state.pool)
-        .await?;
-    let incomplete: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM works WHERE status = 'incomplete'")
-        .fetch_one(&state.pool)
-        .await?;
-    let library: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM works WHERE status = 'library'")
-        .fetch_one(&state.pool)
-        .await?;
-    let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_files WHERE status = 'failed'")
-        .fetch_one(&state.pool)
-        .await?;
+    let counts = load_counts(&state.pool).await?;
+    let staged = counts["staged"].as_i64().unwrap_or(0);
+    let incomplete = counts["incomplete"].as_i64().unwrap_or(0);
+    let library = counts["library"].as_i64().unwrap_or(0);
+    let failed = counts["failed"].as_i64().unwrap_or(0);
     let needs_attention: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM works WHERE needs_attention = true AND status <> 'library'",
     )
@@ -55,7 +72,7 @@ pub async fn dashboard(State(state): State<AppState>) -> AppResult<Json<Value>> 
 
     let session = state.guangya.session().await;
     let storage = if session.logged_in() {
-        state.guangya.assets().await.ok().map(|d| {
+        state.guangya.assets_cached().await.ok().map(|d| {
             json!({
                 "total": d["totalSpaceSize"].as_i64().unwrap_or(0),
                 "used": d["usedSpaceSize"].as_i64().unwrap_or(0),
@@ -220,7 +237,7 @@ pub async fn rematch(
         Some(format!("rematch:{id}")),
         json!({ "mediaId": id, "name": row.name, "tmdbType": ttype, "tmdbId": tid }),
     )
-    .await;
+    .await?;
     if created {
         let st = state.clone();
         let jid = job.id.clone();
@@ -231,7 +248,7 @@ pub async fn rematch(
         let old_parent = row.parent_id.clone();
         tokio::spawn(async move {
             ops::update_job(&st, &jid, |j| j.current = format!("排队中：{file_name}")).await;
-            let _gate = st.rematch_gate.clone().acquire_owned().await.ok();
+            let _gate = st.cloud_write_gate.clone().acquire_owned().await.ok();
             ops::update_job(&st, &jid, |j| j.current = format!("正在重新匹配：{file_name}")).await;
             let res = pipeline::rematch_media(
                 &st,
@@ -251,6 +268,9 @@ pub async fn rematch(
 
 pub async fn retry(State(state): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
     let row = pipeline::get_media(&state, id).await?;
+    if row.status != "failed" {
+        return Err(AppError::bad("仅失败项支持重试；其它文件请使用手动重新匹配"));
+    }
     let (job, created) = ops::create_job(
         &state,
         "retry_media",
@@ -259,7 +279,7 @@ pub async fn retry(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
         Some(format!("retry:{id}")),
         json!({ "mediaId": id, "name": row.name }),
     )
-    .await;
+    .await?;
     if created {
         let st = state.clone();
         let jid = job.id.clone();
@@ -267,7 +287,7 @@ pub async fn retry(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
         let old_parent = row.parent_id.clone();
         tokio::spawn(async move {
             ops::update_job(&st, &jid, |j| j.current = format!("排队中：{file_name}")).await;
-            let _gate = st.rematch_gate.clone().acquire_owned().await.ok();
+            let _gate = st.cloud_write_gate.clone().acquire_owned().await.ok();
             ops::update_job(&st, &jid, |j| j.current = format!("正在重试：{file_name}")).await;
             let res = pipeline::rematch_media(&st, id, false, None, None, None, None).await;
             finish_media_job(&st, &jid, id, "重试", old_parent, res).await;
@@ -376,12 +396,14 @@ pub async fn delete_media(
         Some(format!("delete_media:{id}")),
         json!({ "mediaId": id, "name": row.name, "deleteFiles": delete_files }),
     )
-    .await;
+    .await?;
     if created {
         let st = state.clone();
         let jid = job.id.clone();
         let file_name = row.name.clone();
         tokio::spawn(async move {
+            ops::update_job(&st, &jid, |j| j.current = format!("排队中：{file_name}")).await;
+            let _gate = st.cloud_write_gate.clone().acquire_owned().await.ok();
             ops::update_job(&st, &jid, |j| {
                 j.current = if delete_files {
                     format!("正在删除云盘文件及关联字幕：{file_name}")
@@ -478,6 +500,34 @@ pub async fn read_all_alerts(State(state): State<AppState>) -> AppResult<Json<Va
 static RE_IMG_PATH: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^/[A-Za-z0-9_\-]+\.(jpg|jpeg|png|webp|svg)$").unwrap());
 const IMG_SIZES: &[&str] = &["w92", "w154", "w185", "w300", "w342", "w500", "w780", "original"];
+/// 公开图片代理的 TMDB 客户端短期缓存，避免每张海报都读 DB + 新建 reqwest Client。
+const IMAGE_CLIENT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+static IMAGE_CLIENT_CACHE: Lazy<std::sync::Mutex<Option<(std::time::Instant, TmdbClient)>>> =
+    Lazy::new(|| std::sync::Mutex::new(None));
+
+pub fn clear_public_image_client_cache() {
+    if let Ok(mut guard) = IMAGE_CLIENT_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+async fn public_image_client(state: &AppState) -> AppResult<TmdbClient> {
+    {
+        if let Ok(guard) = IMAGE_CLIENT_CACHE.lock() {
+            if let Some((at, client)) = guard.as_ref() {
+                if at.elapsed() < IMAGE_CLIENT_TTL {
+                    return Ok(client.clone());
+                }
+            }
+        }
+    }
+    let t = settings::load_tmdb(&state.pool, &state.crypto_keys).await?;
+    let client = TmdbClient::new(&t)?;
+    if let Ok(mut guard) = IMAGE_CLIENT_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), client.clone()));
+    }
+    Ok(client)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ImageQuery {
@@ -496,8 +546,7 @@ pub async fn public_image(
     if !IMG_SIZES.contains(&size.as_str()) {
         return Err(AppError::bad("无效的图片尺寸"));
     }
-    let t = settings::load_tmdb(&state.pool, &state.crypto_key).await?;
-    let client = TmdbClient::new(&t)?;
+    let client = public_image_client(&state).await?;
     let (content_type, bytes) = client.fetch_image(&size, &q.path).await?;
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&content_type) {

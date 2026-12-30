@@ -6,7 +6,7 @@ import { useAuth, type AdminUser } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 export default function Setup() {
   const { login } = useAuth();
@@ -17,8 +17,8 @@ export default function Setup() {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (password.length < 6) {
-      toast.error("密码至少 6 个字符");
+    if (password.length < 8) {
+      toast.error("密码至少 8 个字符");
       return;
     }
     if (password !== confirm) {
@@ -73,7 +73,7 @@ export default function Setup() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="password">密码（至少 6 位）</Label>
+                <Label htmlFor="password">密码（至少 8 位）</Label>
                 <Input
                   id="password"
                   type="password"

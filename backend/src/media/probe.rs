@@ -260,6 +260,8 @@ pub async fn probe_source(source: &str, ffprobe_path: &str, timeout_secs: u64) -
         "-show_streams",
     ])
     .arg(source);
+    // 超时 drop future 时同时杀掉 ffprobe 子进程，避免残留进程继续占用连接。
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW

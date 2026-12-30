@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { useAppEvents } from "./sse";
 import type { Job } from "./types";
 
@@ -32,10 +32,12 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const notified = useRef<Set<string>>(new Set());
   const jobsRef = useRef<Job[]>([]);
+  const pollFailures = useRef<Map<string, number>>(new Map());
   jobsRef.current = jobs;
 
   const upsert = useCallback((job: Job) => {
     if (!job || !job.id) return;
+    if (FINAL_STATUSES.has(job.status)) pollFailures.current.delete(job.id);
     setJobs((prev) => {
       const idx = prev.findIndex((x) => x.id === job.id);
       if (idx >= 0) {
@@ -72,7 +74,15 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useAppEvents((ev) => {
-    if (ev.type === "job" && ev.payload?.id) upsert(ev.payload as Job);
+    if (ev.type === "job" && ev.payload?.id) {
+      upsert(ev.payload as Job);
+    } else if (ev.type === "resync") {
+      api<{ jobs: Job[] }>("/api/jobs?active=true")
+        .then((r) => {
+          for (const j of r.jobs || []) upsert(j);
+        })
+        .catch(() => {});
+    }
   });
 
   // 页面加载 / 刷新后恢复仍在运行的后台任务（例如刷新页面后继续显示进度）
@@ -100,14 +110,42 @@ export function JobsProvider({ children }: { children: ReactNode }) {
         if (!alive) return;
         const active = r.jobs || [];
         const activeIds = new Set(active.map((j) => j.id));
-        for (const j of active) upsert(j);
+        for (const j of active) {
+          pollFailures.current.delete(j.id);
+          upsert(j);
+        }
         const missing = jobsRef.current.filter((j) => j.status === "running" && !activeIds.has(j.id));
         for (const j of missing) {
+          if (!alive) return;
           try {
             const g = await api<{ job: Job }>(`/api/jobs/${j.id}`);
+            pollFailures.current.delete(j.id);
             if (alive && g.job) upsert(g.job);
-          } catch {
-            // 任务可能已被清理，忽略
+          } catch (err) {
+            if (!alive) return;
+            if (err instanceof ApiError && err.status === 404) {
+              pollFailures.current.delete(j.id);
+              upsert({
+                ...j,
+                status: "failed",
+                current: "",
+                message: "任务状态已不存在（可能已过期或被清理）",
+                finishedAt: j.finishedAt || new Date().toISOString(),
+              });
+            } else {
+              const count = (pollFailures.current.get(j.id) || 0) + 1;
+              pollFailures.current.set(j.id, count);
+              if (count >= 3) {
+                pollFailures.current.delete(j.id);
+                upsert({
+                  ...j,
+                  status: "failed",
+                  current: "",
+                  message: "无法获取任务状态，请稍后刷新页面重试",
+                  finishedAt: j.finishedAt || new Date().toISOString(),
+                });
+              }
+            }
           }
         }
       } catch {

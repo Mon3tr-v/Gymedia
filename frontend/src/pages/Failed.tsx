@@ -1,27 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, RefreshCw, RotateCcw, SearchCheck, Trash2, TriangleAlert, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useAppEvents } from "@/lib/sse";
 import { isJobFinal, useJobs } from "@/lib/jobs";
 import { formatBytes, formatTime } from "@/lib/utils";
-import type { Job, MediaFile } from "@/lib/types";
+import type { Candidate, Job, MediaFile } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Loading } from "@/components/Loading";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { RematchDialog } from "@/components/RematchDialog";
 
 const CODE_LABEL: Record<string, string> = {
   probe_failed: "探测失败",
@@ -57,13 +47,16 @@ export default function Failed() {
         ["retry_media", "rematch_media", "delete_media"].includes(j.kind),
     );
 
-  const [target, setTarget] = useState<MediaFile | null>(null);
-  const [tmdbType, setTmdbType] = useState("movie");
-  const [tmdbId, setTmdbId] = useState("");
-  const [season, setSeason] = useState("");
-  const [episode, setEpisode] = useState("");
+  const [rematchMedia, setRematchMedia] = useState<MediaFile | null>(null);
+  const [rematchCandidate, setRematchCandidate] = useState<Candidate | null>(null);
+  const reloadTimer = useRef<number | undefined>(undefined);
 
-  const load = useCallback(async (p = page, silent = false) => {
+  const openRematch = (media: MediaFile, candidate?: Candidate) => {
+    setRematchMedia(media);
+    setRematchCandidate(candidate || null);
+  };
+
+  const load = useCallback(async (p: number, silent = false) => {
     if (!silent) setLoading(true);
     try {
       const r = await api<{ items: MediaFile[]; total: number }>(`/api/media?status=failed&page=${p}&pageSize=20`);
@@ -76,21 +69,41 @@ export default function Failed() {
         setLoading(false);
       }
     }
-  }, [page]);
+  }, []);
 
   useEffect(() => {
     load(page);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page]);
+  }, [page, load]);
+
+  useEffect(() => {
+    if (!loading && page > 1 && items.length === 0 && total > 0) {
+      setPage((p) => Math.max(1, p - 1));
+    }
+  }, [loading, page, items.length, total]);
+
+  useEffect(() => {
+    return () => {
+      if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
+    };
+  }, []);
+
+  const scheduleReload = useCallback(() => {
+    if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
+    reloadTimer.current = window.setTimeout(() => load(page, true), 400);
+  }, [load, page]);
 
   useAppEvents((ev) => {
+    if (ev.type === "resync") {
+      scheduleReload();
+      return;
+    }
     if (ev.type === "job" && isJobFinal(ev.payload)) {
       const kind = ev.payload.kind;
       if (["retry_media", "rematch_media", "delete_media", "retry_all_failed"].includes(kind)) {
-        load(page, true);
+        scheduleReload();
       }
     } else if (ev.type === "work") {
-      load(page, true);
+      scheduleReload();
     }
   });
 
@@ -120,52 +133,13 @@ export default function Failed() {
     }
   };
 
-  const openRematch = (m: MediaFile) => {
-    setTarget(m);
-    setTmdbType(m.tmdbType === "tv" ? "tv" : "movie");
-    setTmdbId(m.tmdbId ? String(m.tmdbId) : "");
-    setSeason(m.seasonNumber ? String(m.seasonNumber) : m.parsed?.season ? String(m.parsed.season) : "");
-    setEpisode(m.episodeNumber ? String(m.episodeNumber) : m.parsed?.episode ? String(m.parsed.episode) : "");
-  };
-
-  const submitRematch = async () => {
-    if (!target) return;
-    const idNum = Number(tmdbId);
-    if (!tmdbId.trim() || !Number.isInteger(idNum) || idNum <= 0) {
-      toast.error("请输入有效的 TMDB ID（纯数字）");
-      return;
-    }
-    if (tmdbType === "tv" && (!season || Number.isNaN(Number(season)) || !episode || Number.isNaN(Number(episode)))) {
-      toast.error("剧集重匹配需要填写季号和集号（特别篇季号填 0）");
-      return;
-    }
-    setBusyId(target.id);
-    try {
-      const r = await api<{ job: Job }>(`/api/media/${target.id}/rematch`, {
-        method: "POST",
-        body: {
-          tmdbType,
-          tmdbId: idNum,
-          season: season.trim() ? Number(season) : null,
-          episode: episode.trim() ? Number(episode) : null,
-        },
-      });
-      trackJob(r.job);
-      setTarget(null);
-    } catch (e: any) {
-      toast.error(e.message || "提交重新匹配失败");
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const totalPages = Math.max(1, Math.ceil(total / 20));
 
   return (
     <div className="space-y-6">
       <Card className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center">
-        <div className="flex-1">
-          <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-base font-semibold text-slate-900">
             <TriangleAlert className="h-5 w-5 text-rose-500" /> 失败项
             <span className="rounded-full bg-rose-100/80 px-2 py-0.5 text-xs font-medium text-rose-700">{total} 个</span>
           </div>
@@ -198,7 +172,7 @@ export default function Failed() {
           <div className="mt-3 text-sm font-medium text-slate-600">暂无失败项</div>
         </Card>
       ) : (
-        <div className="grid gap-6">
+        <div className="grid grid-cols-1 gap-6">
           {items.map((m) => (
             <Card key={m.id} className="p-4">
               <div className="flex flex-col gap-3 md:flex-row md:items-start">
@@ -209,10 +183,10 @@ export default function Failed() {
                       {CODE_LABEL[m.failureCode || ""] || m.failureCode || "失败"}
                     </Badge>
                   </div>
-                  <div className="mt-1.5 text-sm leading-relaxed text-rose-700">{m.failureReason || "未知原因"}</div>
+                  <div className="mt-1.5 break-words text-sm leading-relaxed text-rose-700">{m.failureReason || "未知原因"}</div>
                   <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-400">
                     <span>{formatBytes(m.size)}</span>
-                    <span>原路径：{m.cloudPath || m.name}</span>
+                    <span className="break-all">原路径：{m.cloudPath || m.name}</span>
                     <span>更新于 {formatTime(m.updatedAt)}</span>
                     {m.parsed?.title && (
                       <span>
@@ -227,11 +201,7 @@ export default function Failed() {
                       {m.candidates.slice(0, 4).map((c) => (
                         <button
                           key={`${c.tmdbType}-${c.tmdbId}`}
-                          onClick={() => {
-                            openRematch(m);
-                            setTmdbType(c.tmdbType === "tv" ? "tv" : "movie");
-                            setTmdbId(String(c.tmdbId));
-                          }}
+                          onClick={() => openRematch(m, c)}
                           className="rounded-xl border border-white/70 bg-white/60 px-2.5 py-1 text-[11px] text-slate-600 transition hover:bg-white"
                           title="点击填入候选"
                         >
@@ -309,62 +279,21 @@ export default function Failed() {
         }}
       />
 
-      <Dialog open={target !== null} onOpenChange={(o) => !o && setTarget(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>手动匹配 TMDB</DialogTitle>
-            <DialogDescription className="break-all">
-              {target?.name}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <Label>TMDB 类型</Label>
-                <Select value={tmdbType} onValueChange={setTmdbType}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="movie">电影（movie）</SelectItem>
-                    <SelectItem value="tv">剧集（tv）</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label>TMDB ID</Label>
-                <Input
-                  value={tmdbId}
-                  onChange={(e) => setTmdbId(e.target.value)}
-                  placeholder="例如 1726"
-                  inputMode="numeric"
-                />
-              </div>
-            </div>
-            {tmdbType === "tv" && (
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-2">
-                  <Label>季号</Label>
-                  <Input value={season} onChange={(e) => setSeason(e.target.value)} placeholder="1" inputMode="numeric" />
-                </div>
-                <div className="space-y-2">
-                  <Label>集号</Label>
-                  <Input value={episode} onChange={(e) => setEpisode(e.target.value)} placeholder="1" inputMode="numeric" />
-                </div>
-              </div>
-            )}
-          </div>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setTarget(null)}>
-              取消
-            </Button>
-            <Button variant="gradient" onClick={submitRematch} disabled={target !== null && (busyId === target.id || mediaPending(target.id))}>
-              {target !== null && busyId === target.id ? <Loader2 className="animate-spin" /> : <Wand2 />}
-              重新处理
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RematchDialog
+        media={rematchMedia}
+        initialCandidate={rematchCandidate}
+        open={rematchMedia !== null}
+        onOpenChange={(o) => {
+          if (!o) {
+            setRematchMedia(null);
+            setRematchCandidate(null);
+          }
+        }}
+        onDone={() => {
+          setRematchMedia(null);
+          setRematchCandidate(null);
+        }}
+      />
     </div>
   );
 }

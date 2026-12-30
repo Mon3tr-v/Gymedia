@@ -284,13 +284,19 @@ impl FontLibrary {
             let metas = if let Some(m) = self.metas.get(&idx) {
                 m.clone()
             } else {
-                match parse_face_metas(&path) {
-                    Ok(m) => {
+                let parse_path = path.clone();
+                let parsed = tokio::task::spawn_blocking(move || parse_face_metas(&parse_path)).await;
+                match parsed {
+                    Ok(Ok(m)) => {
                         self.metas.insert(idx, m.clone());
                         m
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         last_error = Some(format!("解析字体 {} 失败：{e}", asset.file_name));
+                        continue;
+                    }
+                    Err(e) => {
+                        last_error = Some(format!("解析字体 {} 任务异常：{e}", asset.file_name));
                         continue;
                     }
                 }
@@ -342,12 +348,15 @@ impl FontLibrary {
                 let metas = if let Some(m) = self.metas.get(&idx).cloned() {
                     m
                 } else {
-                    match parse_face_metas(&path) {
-                        Ok(m) => {
+                    let parse_path = path.clone();
+                    let parsed =
+                        tokio::task::spawn_blocking(move || parse_face_metas(&parse_path)).await;
+                    match parsed {
+                        Ok(Ok(m)) => {
                             self.metas.insert(idx, m.clone());
                             m
                         }
-                        Err(_) => continue,
+                        _ => continue,
                     }
                 };
                 if let Some(found) = Self::match_local_metas(

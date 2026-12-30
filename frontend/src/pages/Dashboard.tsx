@@ -23,9 +23,9 @@ import { cn, formatBytes, formatRelative } from "@/lib/utils";
 import type { ActivityLog, AlertRow, Job, TaskRow } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Loading } from "@/components/Loading";
-import { Progress } from "@/components/ui/switch";
+import { Progress } from "@/components/ui/progress";
 
 interface DashData {
   stats: { staged: number; incomplete: number; library: number; failed: number; needsAttention: number };
@@ -62,9 +62,15 @@ export default function Dashboard() {
     load();
   }, [load]);
 
+  useEffect(() => {
+    return () => {
+      if (timer.current) window.clearTimeout(timer.current);
+    };
+  }, []);
+
   useAppEvents((ev) => {
     const jobFinished = ev.type === "job" && isJobFinal(ev.payload);
-    if (!["task", "work", "alert", "guangya"].includes(ev.type) && !jobFinished) return;
+    if (!["task", "work", "alert", "guangya", "resync"].includes(ev.type) && !jobFinished) return;
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => load(true), 600);
   });
@@ -148,11 +154,11 @@ export default function Dashboard() {
       </Card>
 
       {/* Stats */}
-      <div className="grid gap-6 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 xl:grid-cols-4">
         {statCards.map((s) => {
           const Icon = s.icon;
           return (
-            <Link key={s.label} to={s.to} className="group">
+            <Link key={s.label} to={s.to} className="group min-w-0">
               <Card className="p-5 transition-all group-hover:-translate-y-0.5 group-hover:bg-white/70">
                 <div className="flex items-center justify-between">
                   <div>
@@ -169,12 +175,12 @@ export default function Dashboard() {
         })}
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-3">
-        <div className="space-y-6 lg:col-span-2">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="min-w-0 space-y-6 lg:col-span-2">
           {/* Alerts */}
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0">
-              <div>
+            <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:space-y-0">
+              <div className="min-w-0">
                 <CardTitle className="flex items-center gap-2">
                   <BellRing className="h-4 w-4 text-amber-500" /> 内容更新提醒
                   {dash.alertsUnread > 0 && <Badge variant="warning">{dash.alertsUnread} 条未读</Badge>}
@@ -203,11 +209,11 @@ export default function Dashboard() {
                     <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", a.read ? "text-slate-400" : "text-amber-500")} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="font-medium text-slate-800">{a.title}</span>
-                        {!a.read && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />}
-                        <span className="ml-auto text-[11px] text-slate-400">{formatRelative(a.createdAt)}</span>
+                        <span className="min-w-0 break-words font-medium text-slate-800">{a.title}</span>
+                        {!a.read && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />}
+                        <span className="ml-auto shrink-0 text-[11px] text-slate-400">{formatRelative(a.createdAt)}</span>
                       </div>
-                      <div className="mt-0.5 text-xs leading-relaxed text-slate-500">{a.message}</div>
+                      <div className="mt-0.5 break-words text-xs leading-relaxed text-slate-500">{a.message}</div>
                     </div>
                     {!a.read && (
                       <Button size="sm" variant="ghost" onClick={() => readAlert(a.id)}>
@@ -241,7 +247,7 @@ export default function Dashboard() {
                         )}
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="text-slate-700">{l.message}</div>
+                        <div className="break-words text-slate-700">{l.message}</div>
                         <div className="text-[11px] text-slate-400">
                           {formatRelative(l.createdAt)} · {l.category}
                         </div>
@@ -254,7 +260,7 @@ export default function Dashboard() {
           </Card>
         </div>
 
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           {/* Storage */}
           <Card>
             <CardHeader>

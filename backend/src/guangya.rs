@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock};
 
+use crate::crypto::CryptoKeys;
 use crate::error::{AppError, AppResult};
 use crate::settings::{self, GuangyaSession};
 
@@ -99,11 +100,30 @@ fn api_message(v: &Value) -> String {
     snippet(&v.to_string())
 }
 
-/// 接口返回是否算成功：显式把限流码/限流文案判为失败（即使 msg 为空）。
-fn api_response_ok(code: i64, msg: &str) -> bool {
+/// 解析上游错误文本末尾的结构化 `(code N)`。
+/// 业务码分类优先走这里，中文文案仅作为无 code 时的兜底，降低对易变文案的依赖。
+pub fn upstream_error_code(msg: &str) -> Option<i64> {
+    let start = msg.rfind("(code ")?;
+    let rest = &msg[start + 6..];
+    let end = rest.find(')')?;
+    rest[..end].trim().parse().ok()
+}
+
+/// 光鸭「限流/请求过于频繁」业务码。
+pub fn is_rate_limit_code(code: i64) -> bool {
+    matches!(code, 127 | 429)
+}
+
+/// 光鸭「文件不存在/已删除」业务码。
+pub fn is_not_found_code(code: i64) -> bool {
+    matches!(code, 143 | 149)
+}
+
+/// 接口返回是否算成功：仅 code 0/200 或显式 success 文案算成功；
+/// 非 0 code 即使 msg 为空也必须判为失败（避免把未知错误当成功）。
+pub(crate) fn api_response_ok(code: i64, msg: &str) -> bool {
     let low = msg.to_lowercase();
-    if code == 127
-        || code == 429
+    if is_rate_limit_code(code)
         || msg.contains("频繁")
         || msg.contains("稍后重试")
         || low.contains("too many requests")
@@ -111,7 +131,7 @@ fn api_response_ok(code: i64, msg: &str) -> bool {
     {
         return false;
     }
-    code == 0 || code == 200 || msg.is_empty() || msg.eq_ignore_ascii_case("success")
+    code == 0 || code == 200 || msg.eq_ignore_ascii_case("success")
 }
 
 /// 判断上游错误是否值得重试（限流、网络抖动、临时 5xx）。
@@ -119,14 +139,15 @@ fn is_retryable_upstream(err: &AppError) -> bool {
     let AppError::Upstream(msg) = err else {
         return false;
     };
+    if upstream_error_code(msg).map(is_rate_limit_code).unwrap_or(false) {
+        return true;
+    }
     let lower = msg.to_lowercase();
     lower.contains("频繁")
         || lower.contains("稍后重试")
         || lower.contains("too many requests")
         || lower.contains("rate limit")
         || lower.contains("http 429")
-        || lower.contains("code 127")
-        || lower.contains("code 429")
         || lower.contains("请求失败")
         || lower.contains("timed out")
         || lower.contains("timeout")
@@ -191,7 +212,7 @@ fn is_rate_limit_response(status: reqwest::StatusCode, val: &Value) -> bool {
         return true;
     }
     let code = vnum(&val["code"]);
-    if code == 127 || code == 429 {
+    if is_rate_limit_code(code) {
         return true;
     }
     let msg = api_message(val).to_lowercase();
@@ -247,36 +268,42 @@ pub struct GuangyaManager {
     http: reqwest::Client,
     download_http: reqwest::Client,
     pool: PgPool,
-    key: [u8; 32],
+    keys: CryptoKeys,
     pub device_id: String,
     session: RwLock<GuangyaSession>,
     refresh_lock: Mutex<()>,
     limiter: ApiRateLimiter,
+    /// 云盘容量短期缓存（TTL 60s），避免 dashboard 高频请求反复打光鸭 assets 接口。
+    assets_cache: RwLock<Option<(Instant, Value)>>,
 }
 
 impl GuangyaManager {
-    pub async fn new(pool: PgPool, key: [u8; 32], device_id: String) -> AppResult<Arc<Self>> {
+    pub async fn new(pool: PgPool, keys: CryptoKeys, device_id: String) -> AppResult<Arc<Self>> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(40))
             .connect_timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT)
             .build()
             .map_err(|e| AppError::internal(format!("build http client failed: {e}")))?;
+        // 下载/流式中继客户端：连接超时 + 读空闲超时（每次读重置，不限制活跃长视频流的总时长），
+        // 避免 CDN 卡死时连接永久占用；探测/字幕下载等有限下载在各调用点再设置整体 timeout。
         let download_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
             .user_agent(USER_AGENT)
             .build()
             .map_err(|e| AppError::internal(format!("build download client failed: {e}")))?;
-        let session = settings::load_session(&pool, &key).await?;
+        let session = settings::load_session(&pool, &keys).await?;
         Ok(Arc::new(Self {
             http,
             download_http,
             pool,
-            key,
+            keys,
             device_id,
             session: RwLock::new(session),
             refresh_lock: Mutex::new(()),
             limiter: ApiRateLimiter::new(Duration::from_millis(env_min_interval_ms())),
+            assets_cache: RwLock::new(None),
         }))
     }
 
@@ -288,13 +315,11 @@ impl GuangyaManager {
         self.session.read().await.logged_in()
     }
 
-    pub fn account_base(&self) -> &'static str {
-        ACCOUNT_BASE
-    }
-
     async fn persist(&self, session: &GuangyaSession) -> AppResult<()> {
-        settings::save_session(&self.pool, &self.key, session).await?;
+        settings::save_session(&self.pool, &self.keys, session).await?;
         *self.session.write().await = session.clone();
+        // 账号/会话变化后失效容量缓存
+        *self.assets_cache.write().await = None;
         Ok(())
     }
 
@@ -568,14 +593,6 @@ impl GuangyaManager {
     }
 
     // ---------- Account ----------
-
-    pub async fn user_me(&self) -> AppResult<Value> {
-        let session = self.session.read().await.clone();
-        if !session.logged_in() {
-            return Err(AppError::Unauthorized("光鸭云盘未登录".into()));
-        }
-        self.user_me_with(&session.access_token).await
-    }
 
     async fn user_me_with(&self, token: &str) -> AppResult<Value> {
         let headers = self.account_headers();
@@ -964,6 +981,19 @@ impl GuangyaManager {
         self.api_data("/nd.bizassets.s/v1/get_assets", json!({})).await
     }
 
+    /// 带 60 秒缓存的容量查询：dashboard 每次请求不再直接打光鸭上游。
+    pub async fn assets_cached(&self) -> AppResult<Value> {
+        const TTL: Duration = Duration::from_secs(60);
+        if let Some((at, val)) = self.assets_cache.read().await.as_ref() {
+            if at.elapsed() < TTL {
+                return Ok(val.clone());
+            }
+        }
+        let val = self.assets().await?;
+        *self.assets_cache.write().await = Some((Instant::now(), val.clone()));
+        Ok(val)
+    }
+
     /// Shared streaming client (no overall timeout) used by the internal Range probe proxy.
     pub fn download_client(&self) -> &reqwest::Client {
         &self.download_http
@@ -994,10 +1024,23 @@ mod tests {
         assert!(api_response_ok(0, ""));
         assert!(api_response_ok(200, "success"));
         assert!(api_response_ok(0, "ok"));
+        assert!(!api_response_ok(400, ""), "non-zero code with empty msg must fail");
         assert!(!api_response_ok(127, ""));
         assert!(!api_response_ok(429, ""));
         assert!(!api_response_ok(0, "操作过于频繁，请稍后重试"));
         assert!(!api_response_ok(400, "invalid"));
+    }
+
+    #[test]
+    fn upstream_error_code_parses_structured_codes() {
+        assert_eq!(
+            upstream_error_code("光鸭接口 /x 失败: 限流 (code 127)"),
+            Some(127)
+        );
+        assert_eq!(upstream_error_code("光鸭接口 /x 失败: (code 143)"), Some(143));
+        assert_eq!(upstream_error_code("plain text"), None);
+        assert!(is_rate_limit_code(127) && is_rate_limit_code(429));
+        assert!(is_not_found_code(143) && is_not_found_code(149));
     }
 
     #[test]

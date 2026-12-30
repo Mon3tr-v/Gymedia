@@ -12,9 +12,13 @@ import { WorkCard } from "@/components/WorkCard";
 import { WorkDetailDialog } from "@/components/WorkDetailDialog";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 
+const PAGE_SIZE = 50;
+
 export default function Staging() {
   const [items, setItems] = useState<Work[]>([]);
   const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Work | null>(null);
@@ -45,28 +49,50 @@ export default function Staging() {
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const r = await api<{ items: Work[] }>("/api/works?status=staged");
+      const r = await api<{ items: Work[]; total: number }>(
+        `/api/works?status=staged&page=${page}&pageSize=${PAGE_SIZE}`,
+      );
       setItems(r.items || []);
+      setTotal(r.total ?? (r.items || []).length);
       setSelected((prev) => new Set(Array.from(prev).filter((id) => r.items.some((w) => w.id === id))));
     } catch (e: any) {
       if (!silent) toast.error(e.message || "加载中转站失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page]);
 
   useEffect(() => {
     load();
   }, [load]);
 
+  useEffect(() => {
+    return () => {
+      if (timer.current) window.clearTimeout(timer.current);
+    };
+  }, []);
+
+  // 当前页被清空（删除/确认/移出最新页）时自动回到上一页
+  useEffect(() => {
+    if (!loading && page > 1 && displayItems.length === 0 && total > 0) {
+      setPage((p) => Math.max(1, p - 1));
+    }
+  }, [loading, page, displayItems.length, total]);
+
   useAppEvents((ev) => {
+    if (ev.type === "resync") {
+      load(true);
+      return;
+    }
     if (ev.type === "job" && isJobFinal(ev.payload)) {
       const j = ev.payload as Job;
-      if ((j.kind === "confirm_work" || j.kind === "delete_work") && typeof j.meta?.workId === "number") {
-        setItems((prev) => prev.filter((w) => w.id !== j.meta.workId));
+      const workId = j.meta?.workId;
+      if ((j.kind === "confirm_work" || j.kind === "delete_work") && typeof workId === "number") {
+        setItems((prev) => prev.filter((w) => w.id !== workId));
       }
-      if (j.kind === "confirm_works" && Array.isArray(j.result?.succeeded)) {
-        const done = new Set<number>(j.result.succeeded.map((x: any) => x.id));
+      const succeeded = j.result?.succeeded;
+      if (j.kind === "confirm_works" && Array.isArray(succeeded)) {
+        const done = new Set<number>(succeeded.map((x: any) => x.id));
         setItems((prev) => prev.filter((w) => !done.has(w.id)));
       }
     }
@@ -112,8 +138,8 @@ export default function Staging() {
   return (
     <div className="space-y-6">
       <Card className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center">
-        <div className="flex-1">
-          <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-base font-semibold text-slate-900">
             <PackageCheck className="h-5 w-5 text-indigo-500" /> 中转站
             <span className="rounded-full bg-indigo-100/80 px-2 py-0.5 text-xs font-medium text-indigo-700">
               {displayItems.length} 个作品
@@ -142,7 +168,7 @@ export default function Staging() {
           <div className="mt-3 text-sm font-medium text-slate-600">中转站是空的</div>
         </Card>
       ) : (
-        <div className="grid gap-6">
+        <div className="grid grid-cols-1 gap-6">
           {displayItems.map((w) => (
             <WorkCard
               key={w.id}
@@ -168,6 +194,25 @@ export default function Staging() {
               }
             />
           ))}
+        </div>
+      )}
+
+      {total > PAGE_SIZE && (
+        <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-slate-500">
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+            上一页
+          </Button>
+          <span>
+            第 {page} / {Math.max(1, Math.ceil(total / PAGE_SIZE))} 页 · 共 {total} 个作品
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page >= Math.ceil(total / PAGE_SIZE)}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            下一页
+          </Button>
         </div>
       )}
 

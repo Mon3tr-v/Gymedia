@@ -21,9 +21,14 @@
 ## 快速开始（Docker Compose）
 
 ```bash
-cp .env.example .env    # 修改 APP_SECRET / JWT_SECRET（必填），按需修改 APP_PORT
+cp .env.example .env
+# 生成两个不同的随机密钥（各执行一次），分别填入 .env 的 APP_SECRET / JWT_SECRET（必填）
+openssl rand -hex 32
+openssl rand -hex 32
 docker compose up -d --build
 ```
+
+> `APP_SECRET` / `JWT_SECRET` 会在启动时强校验：缺失、空白、不足 32 字节、占位/弱值（含 `change-me`、`changeme`、`please-change`、`replace-me`）或两者相同都会拒绝启动。新配置密文使用 HKDF-SHA256 派生的 `enc:v2:` 格式，旧 `enc:v1:` 密文可兼容读取并在启动时自动迁移；仅更换 `JWT_SECRET` 只影响管理员登录，更换 `APP_SECRET` 会使已保存的加密配置失效。`/playgy` 播放链接默认 30 天过期（`PLAYGY_URL_TTL_SECS` 可调），可用独立 `PLAYGY_SECRET` 轮换播放签名密钥；旧版无过期时间的 STRM 链接升级后需重新同步 STRM 并刷新 Emby 媒体库。
 
 访问 `http://<主机>:3000` → 首次进入创建管理员 → 在「设置」中完成 光鸭登录 → 目录配置（选 root 后一键生成标准目录）→ TMDB 与代理 → 开始扫描。
 

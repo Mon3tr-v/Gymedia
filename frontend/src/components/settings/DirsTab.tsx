@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 import type { Directories, DirRef, SettingsData } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DirectoryPicker } from "@/components/DirectoryPicker";
 
 type DirKey = keyof Directories;

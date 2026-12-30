@@ -8,16 +8,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
-const DEFAULT_NAMING: NamingSettings = {
-  movieFolder: "{title} ({year}) [tmdb-{tmdbid}]",
-  movieFile: "{title} ({year}) - {resolution} {video_codec} {audio_codec} {hdr}",
-  collectionFolder: "{collection} [tmdb-{collection_tmdbid}]",
-  collectionMovieFolder: "{title} ({year}) [tmdb-{tmdbid}]",
-  tvFolder: "{title} ({year}) [tmdb-{tmdbid}]",
-  seasonFolder: "Season {season:02}",
-  episodeFile: "{title} - S{season:02}E{episode:02} - {episode_title} - {resolution} {video_codec} {audio_codec} {hdr}",
-};
-
 type NamingKey = keyof NamingSettings;
 
 const FIELDS: { key: NamingKey; label: string; scope: "目录" | "文件" }[] = [
@@ -52,28 +42,40 @@ export function NamingTab({
 }) {
   const [naming, setNaming] = useState<NamingSettings>(settings.naming);
   const [tokens, setTokens] = useState<TokenInfo[]>([]);
+  const [defaults, setDefaults] = useState<NamingSettings | null>(null);
   const [preview, setPreview] = useState<Record<string, PreviewResult>>({});
   const [active, setActive] = useState<NamingKey>("movieFile");
   const [saving, setSaving] = useState(false);
   const saveTimer = useRef<number | undefined>(undefined);
+  const previewSeq = useRef(0);
 
   useEffect(() => {
     setNaming(settings.naming);
   }, [settings.naming]);
 
   useEffect(() => {
-    api<{ tokens: TokenInfo[] }>("/api/naming/tokens")
-      .then((r) => setTokens(r.tokens || []))
+    return () => {
+      previewSeq.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    api<{ tokens: TokenInfo[]; defaults?: NamingSettings }>("/api/naming/tokens")
+      .then((r) => {
+        setTokens(r.tokens || []);
+        if (r.defaults) setDefaults(r.defaults);
+      })
       .catch(() => {});
   }, []);
 
   const runPreview = useCallback(async (n: NamingSettings) => {
+    const seq = ++previewSeq.current;
     try {
       const r = await api<{ results: Record<string, PreviewResult> }>("/api/naming/preview", {
         method: "POST",
         body: { naming: n },
       });
-      setPreview(r.results || {});
+      if (seq === previewSeq.current) setPreview(r.results || {});
     } catch {
       // 预览失败不打断编辑
     }
@@ -99,7 +101,11 @@ export function NamingTab({
   };
 
   const resetDefaults = () => {
-    setNaming(DEFAULT_NAMING);
+    if (!defaults) {
+      toast.error("默认模板尚未加载，请稍后重试");
+      return;
+    }
+    setNaming(defaults);
     toast.success("已恢复默认模板");
   };
 
@@ -121,7 +127,7 @@ export function NamingTab({
   };
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px] lg:items-start">
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_320px] lg:items-start">
       {/* 左：模板输入 */}
       <Card>
         <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:space-y-0">
@@ -186,14 +192,14 @@ export function NamingTab({
 
       {/* 右：Token 列表（简短的示例预览） */}
       <Card className="lg:sticky lg:top-6">
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-4">
+        <CardHeader className="flex-col gap-2 pb-4 sm:flex-row sm:items-center sm:justify-between sm:space-y-0">
           <CardTitle className="flex items-center gap-2 text-base">
             <Braces className="h-4 w-4 text-indigo-500" /> Token
           </CardTitle>
           <span className="max-w-[160px] truncate text-xs text-slate-500">{activeField.label}</span>
         </CardHeader>
         <CardContent className="max-h-[calc(100vh-210px)] overflow-y-auto px-4 pb-4 pt-0">
-          <div className="grid gap-1">
+          <div className="grid grid-cols-1 gap-1">
             {tokens.map((t) => {
               const scopeOk =
                 activeField.scope === "文件" ? t.scopes.includes("file") : t.scopes.includes("folder");

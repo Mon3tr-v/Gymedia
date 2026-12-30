@@ -8,7 +8,7 @@ anyhow = "1"
 axum = { version = "0.8", features = ["macros", "ws"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "json", "migrate"] }
@@ -20,12 +20,14 @@ rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 aes-gcm = "0.10"
+hkdf = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 regex = "1"
 once_cell = "1"
 futures = "0.3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

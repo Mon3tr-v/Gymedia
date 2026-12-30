@@ -4,6 +4,7 @@ use sqlx::PgPool;
 
 use crate::bus::EventBus;
 use crate::config::AppConfig;
+use crate::crypto::CryptoKeys;
 use crate::guangya::GuangyaManager;
 
 #[derive(Clone)]
@@ -11,7 +12,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub redis: redis::Client,
     pub config: Arc<AppConfig>,
-    pub crypto_key: Arc<[u8; 32]>,
+    pub crypto_keys: Arc<CryptoKeys>,
     pub bus: EventBus,
     pub guangya: Arc<GuangyaManager>,
     /// 随机 token，保护仅限容器内访问的 Range 探测代理（/internal/probe/{fileId}?token=...）
@@ -26,6 +27,9 @@ pub struct AppState {
     pub ops: Arc<crate::ops::OperationManager>,
     /// 跨重匹配任务共享的进程级目录缓存（带 TTL，写操作/清理后按需失效）
     pub dir_cache: Arc<crate::pipeline::mover::DirCache>,
-    /// 重匹配/重试全局串行闸门（同一时刻只处理一个重匹配任务，其余排队）
-    pub rematch_gate: Arc<tokio::sync::Semaphore>,
+    /// 云盘写操作全局串行闸门（扫描、重匹配/重试、确认入库、删除、忽略、检查更新等共享；
+    /// 同一时刻只允许一个会移动/删除/重命名云盘目录或改写作品状态的任务执行，其余排队）
+    pub cloud_write_gate: Arc<tokio::sync::Semaphore>,
+    /// `/playgy` 有效签名请求的进程级速率限制（保护光鸭取链接口不被泄露 URL 刷爆）
+    pub play_rate: Arc<crate::strm::PlayRateLimiter>,
 }

@@ -74,21 +74,6 @@ pub struct MediaFileRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct CompanionRow {
-    pub id: i64,
-    pub media_file_id: i64,
-    pub cloud_file_id: String,
-    pub parent_id: String,
-    pub original_name: String,
-    pub role: String,
-    pub lang_tags: Option<String>,
-    pub target_name: String,
-    pub moved: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-#[serde(rename_all = "camelCase")]
 pub struct TaskRow {
     pub id: i64,
     pub kind: String,

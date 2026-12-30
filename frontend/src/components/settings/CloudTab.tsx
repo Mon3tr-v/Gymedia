@@ -7,7 +7,7 @@ import { formatTime } from "@/lib/utils";
 import type { GuangyaView } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
@@ -34,6 +34,7 @@ export function CloudTab({
   const [qrError, setQrError] = useState("");
   const pollTimer = useRef<number | undefined>(undefined);
   const expireTimer = useRef<number | undefined>(undefined);
+  const qrGeneration = useRef(0);
 
   // SMS login
   const [phone, setPhone] = useState("+86 ");
@@ -44,7 +45,8 @@ export function CloudTab({
   const [smsHint, setSmsHint] = useState("");
 
   const stopQrPolling = () => {
-    if (pollTimer.current) window.clearInterval(pollTimer.current);
+    qrGeneration.current += 1;
+    if (pollTimer.current) window.clearTimeout(pollTimer.current);
     if (expireTimer.current) window.clearTimeout(expireTimer.current);
     pollTimer.current = undefined;
     expireTimer.current = undefined;
@@ -52,21 +54,32 @@ export function CloudTab({
 
   useEffect(() => () => stopQrPolling(), []);
 
+  useEffect(() => {
+    if (mode === "qr") return;
+    stopQrPolling();
+    setQrStatus("idle");
+    setQrError("");
+  }, [mode]);
+
   const startQr = async () => {
     stopQrPolling();
+    const gen = qrGeneration.current;
     setQrStatus("loading");
     setQrError("");
     try {
       const r = await api<QrStartResp>("/api/guangya/login/qr/start", { method: "POST" });
+      if (gen !== qrGeneration.current) return;
       setQr(r);
       setQrStatus("waiting");
       const intervalMs = Math.max(2, r.interval || 5) * 1000;
-      pollTimer.current = window.setInterval(async () => {
+      const pollOnce = async () => {
+        if (gen !== qrGeneration.current) return;
         try {
           const p = await api<{ status: string; message?: string; session?: GuangyaView }>(
             "/api/guangya/login/qr/poll",
             { method: "POST", body: { deviceCode: r.deviceCode } },
           );
+          if (gen !== qrGeneration.current) return;
           if (p.status === "success") {
             stopQrPolling();
             setQrStatus("idle");
@@ -74,8 +87,12 @@ export function CloudTab({
             toast.success("光鸭云盘扫码登录成功");
             if (p.session) onChanged(p.session);
             else {
-              const g = await api<GuangyaView>("/api/guangya/status");
-              onChanged(g);
+              try {
+                const g = await api<GuangyaView>("/api/guangya/status");
+                onChanged(g);
+              } catch {
+                // 忽略状态刷新失败，SSE/下次刷新会同步
+              }
             }
           } else if (p.status === "expired" || p.status === "denied") {
             stopQrPolling();
@@ -85,18 +102,24 @@ export function CloudTab({
             stopQrPolling();
             setQrStatus("error");
             setQrError(p.message || "扫码登录异常");
+          } else {
+            pollTimer.current = window.setTimeout(pollOnce, intervalMs);
           }
         } catch (e: any) {
+          if (gen !== qrGeneration.current) return;
           stopQrPolling();
           setQrStatus("error");
           setQrError(e.message || "轮询扫码状态失败");
         }
-      }, intervalMs);
+      };
+      pollTimer.current = window.setTimeout(pollOnce, intervalMs);
       expireTimer.current = window.setTimeout(() => {
+        if (gen !== qrGeneration.current) return;
         stopQrPolling();
         setQrStatus((s) => (s === "waiting" ? "expired" : s));
       }, Math.max(60, r.expiresIn || 300) * 1000);
     } catch (e: any) {
+      if (gen !== qrGeneration.current) return;
       setQrStatus("error");
       setQrError(e.message || "获取登录二维码失败");
     }
@@ -193,7 +216,7 @@ export function CloudTab({
             </div>
           ) : (
             <div className="space-y-4">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <button
                   onClick={() => setMode("qr")}
                   className={`flex items-center gap-2 rounded-2xl px-4 py-2 text-sm font-medium transition ${
@@ -213,10 +236,10 @@ export function CloudTab({
               </div>
 
               {mode === "qr" ? (
-                <div className="flex flex-col items-center gap-4 rounded-3xl border border-white/60 bg-white/45 p-6 sm:flex-row sm:items-start">
-                  <div className="flex h-52 w-52 shrink-0 items-center justify-center rounded-3xl bg-white p-3 shadow-md">
+                <div className="flex flex-col items-center gap-4 rounded-3xl border border-white/60 bg-white/45 p-4 sm:flex-row sm:items-start sm:p-6">
+                  <div className="flex aspect-square w-full max-w-[208px] shrink-0 items-center justify-center rounded-3xl bg-white p-3 shadow-md">
                     {qr && qrStatus === "waiting" && qrValue ? (
-                      <QRCodeSVG value={qrValue} size={180} />
+                      <QRCodeSVG value={qrValue} size={180} className="h-auto w-full max-w-[180px]" />
                     ) : qrStatus === "loading" ? (
                       <Loader2 className="h-8 w-8 animate-spin text-indigo-500" />
                     ) : (

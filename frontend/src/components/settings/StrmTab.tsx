@@ -45,7 +45,7 @@ function ToggleRow({
       className={`flex items-center justify-between gap-3 rounded-2xl border border-white/60 bg-white/40 px-4 py-3 ${className || ""}`}
     >
       <span className="text-sm font-medium text-slate-800">{label}</span>
-      <Switch checked={checked} onCheckedChange={onChange} disabled={disabled} />
+      <Switch checked={checked} onCheckedChange={onChange} disabled={disabled} aria-label={label} />
     </div>
   );
 }
@@ -91,7 +91,6 @@ export function StrmTab({
     setEmbyDataDir(s0.embyDataDir);
     setHasKey(s0.hasEmbyApiKey);
     setKeyMasked(s0.embyApiKeyMasked);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings.strm]);
 
   const loadStatus = useCallback(async () => {
@@ -263,7 +262,7 @@ export function StrmTab({
                 />
               </label>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <ToggleRow label="字幕" checked={true} onChange={() => {}} disabled />
               <ToggleRow label="字体目录" checked={syncFonts} onChange={setSyncFonts} />
               <ToggleRow label="外部音轨" checked={syncAudio} onChange={setSyncAudio} />
@@ -282,7 +281,7 @@ export function StrmTab({
             <div className="flex items-center gap-2 px-1">
               <span className="text-sm font-semibold text-slate-900">数据与访问</span>
             </div>
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="strm-data-dir" className="text-xs font-medium text-slate-500">
                   数据目录
@@ -328,7 +327,7 @@ export function StrmTab({
               <span className="text-sm font-semibold text-slate-900">Emby 反代</span>
               <span className="ml-auto text-[11px] text-slate-400">反代端口 {s0.embyProxyPort}</span>
             </div>
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="emby-url" className="text-xs font-medium text-slate-500">
                   Emby 地址
@@ -343,17 +342,20 @@ export function StrmTab({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="emby-key" className="text-xs font-medium text-slate-500">
-                  Emby API Key
+                  Emby API Key（旧版兼容，可留空）
                 </Label>
                 <Input
                   id="emby-key"
                   type="password"
                   value={embyApiKey}
                   onChange={(e) => setEmbyApiKey(e.target.value)}
-                  placeholder={hasKey ? keyMasked : "API Key"}
+                  placeholder={hasKey ? keyMasked : "可留空（直链校验改用客户端 Emby Token）"}
                   autoComplete="off"
                   className="h-9 font-mono text-sm"
                 />
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  直链 302/中继只使用调用方自己的 Emby Token 查询条目并鉴权，不再使用此 Key 绕过登录；此字段仅为旧配置兼容保留。
+                </p>
               </div>
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="emby-data-dir" className="text-xs font-medium text-slate-500">

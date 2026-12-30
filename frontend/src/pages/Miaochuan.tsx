@@ -16,7 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, getToken } from "@/lib/api";
+import { api, apiBlob, uploadJsonFile } from "@/lib/api";
 import type { DirRef } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -25,7 +25,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Loading } from "@/components/Loading";
 import { DirectoryPicker } from "@/components/DirectoryPicker";
-import { Progress, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/switch";
+import { Progress } from "@/components/ui/progress";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface Job {
   id: number;
@@ -51,6 +52,7 @@ interface Job {
 }
 
 interface Preview {
+  uploadId?: string;
   validFiles: number;
   skippedFiles: number;
   totalFiles: number;
@@ -113,10 +115,6 @@ function formatBytes(bytes: number): string {
   return `${v.toFixed(2)} ${units[i]}`;
 }
 
-const FETCH_HEADERS = () => ({
-  Authorization: `Bearer ${getToken()}`,
-});
-
 function jobEqual(a: Job, b: Job): boolean {
   if (a === b) return true;
   return (
@@ -128,8 +126,9 @@ function jobEqual(a: Job, b: Job): boolean {
     a.skipCount === b.skipCount &&
     a.failCount === b.failCount &&
     a.message === b.message &&
-    a.options === b.options &&
-    a.result === b.result
+    a.updatedAt === b.updatedAt &&
+    JSON.stringify(a.options) === JSON.stringify(b.options) &&
+    JSON.stringify(a.result) === JSON.stringify(b.result)
   );
 }
 
@@ -144,26 +143,42 @@ const ProblemList = memo(function ProblemList({
   running: boolean;
   refreshKey: string;
 }) {
+  const PROBLEM_PAGE_SIZE = 100;
   const [items, setItems] = useState<ProblemItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [moreLoading, setMoreLoading] = useState(false);
   const lastKey = useRef<string>("");
+  const pagesRef = useRef(1);
 
   const load = useCallback(
     async (silent: boolean) => {
+      const count = pagesRef.current;
       if (!silent) setLoading(true);
       try {
-        const r = await api<{ total: number; items: ProblemItem[] }>(
-          `/api/miaochuan/jobs/${jobId}/items?status=problem&page=0&pageSize=100`,
+        const results = await Promise.all(
+          Array.from({ length: count }, (_, idx) =>
+            api<{ total: number; items: ProblemItem[] }>(
+              `/api/miaochuan/jobs/${jobId}/items?status=problem&page=${idx + 1}&pageSize=${PROBLEM_PAGE_SIZE}`,
+            ),
+          ),
         );
+        const seen = new Set<number>();
+        const next = results
+          .flatMap((r) => r.items || [])
+          .filter((it) => {
+            if (seen.has(it.id)) return false;
+            seen.add(it.id);
+            return true;
+          });
         setItems((prev) => {
-          const next = r.items || [];
           if (prev.length === next.length && prev.every((p, i) => p.id === next[i].id && p.status === next[i].status)) {
             return prev;
           }
           return next;
         });
-        setTotal((prev) => (prev === (r.total ?? 0) ? prev : r.total ?? 0));
+        setTotal((prev) => (prev === (results[0]?.total ?? 0) ? prev : results[0]?.total ?? 0));
       } catch {
         // 忽略静默刷新失败
       } finally {
@@ -175,6 +190,8 @@ const ProblemList = memo(function ProblemList({
 
   useEffect(() => {
     lastKey.current = "";
+    pagesRef.current = 1;
+    setPages(1);
     setItems([]);
     setTotal(0);
     load(false);
@@ -193,6 +210,28 @@ const ProblemList = memo(function ProblemList({
     return () => window.clearInterval(timer);
   }, [running, load]);
 
+  const loadMore = async () => {
+    if (moreLoading) return;
+    setMoreLoading(true);
+    const nextPage = pagesRef.current + 1;
+    try {
+      const r = await api<{ total: number; items: ProblemItem[] }>(
+        `/api/miaochuan/jobs/${jobId}/items?status=problem&page=${nextPage}&pageSize=${PROBLEM_PAGE_SIZE}`,
+      );
+      pagesRef.current = nextPage;
+      setPages(nextPage);
+      setItems((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...(r.items || []).filter((x) => !seen.has(x.id))];
+      });
+      setTotal(r.total ?? 0);
+    } catch {
+      // 下次点击重试
+    } finally {
+      setMoreLoading(false);
+    }
+  };
+
   if (loading) return <div className="text-xs text-slate-400">加载问题项…</div>;
   if (total === 0) {
     return (
@@ -205,7 +244,9 @@ const ProblemList = memo(function ProblemList({
     <>
       <div className="flex items-center justify-between text-xs text-slate-500">
         <span>问题项 {total}</span>
-        <span>显示前 {items.length} 条</span>
+        <span>
+          已加载 {items.length}/{total} 条（{pages} 页）
+        </span>
       </div>
       <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
         {items.map((it) => (
@@ -222,6 +263,16 @@ const ProblemList = memo(function ProblemList({
           </div>
         ))}
       </div>
+      {items.length < total && (
+        <button
+          type="button"
+          onClick={loadMore}
+          disabled={moreLoading}
+          className="mt-2 w-full rounded-xl border border-white/70 bg-white/50 px-3 py-1.5 text-xs font-medium text-indigo-600 transition hover:bg-white disabled:opacity-50"
+        >
+          {moreLoading ? "加载中…" : `加载更多（剩余 ${total - items.length} 条）`}
+        </button>
+      )}
     </>
   );
 });
@@ -488,19 +539,10 @@ const JobsPanel = memo(function JobsPanel({ focusJobId }: { focusJobId: number |
 
   const downloadExport = useCallback(async (job: Job) => {
     try {
-      const res = await fetch(`/api/miaochuan/jobs/${job.id}/export`, { headers: FETCH_HEADERS() });
-      if (!res.ok) {
-        let msg = "下载失败";
-        try {
-          const j = await res.json();
-          msg = j?.error?.message || msg;
-        } catch {
-          // ignore
-        }
-        throw new Error(msg);
-      }
-      const blob = await res.blob();
-      const cd = res.headers.get("Content-Disposition") || "";
+      const { blob, headers } = await apiBlob(`/api/miaochuan/jobs/${job.id}/export`, {
+        timeoutMs: 120000,
+      });
+      const cd = headers.get("Content-Disposition") || "";
       let filename = (job.result?.suggestedFileName as string) || `miaochuan-export-${job.id}.json`;
       const m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
       if (m) {
@@ -517,7 +559,7 @@ const JobsPanel = memo(function JobsPanel({ focusJobId }: { focusJobId: number |
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e: any) {
       toast.error(e.message || "下载失败");
     }
@@ -580,28 +622,58 @@ export default function Miaochuan() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [sampleCount, setSampleCount] = useState("20");
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [focusJobId, setFocusJobId] = useState<number | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      uploadSeqRef.current += 1;
+      uploadAbortRef.current?.abort();
+    };
+  }, []);
+
+  const beginUpload = () => {
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const seq = ++uploadSeqRef.current;
+    setUploadProgress(0);
+    return { controller, seq };
+  };
 
   const handleFile = async (file: File) => {
     setImportFile(file);
     setPreview(null);
     setPreviewLoading(true);
+    const { controller, seq } = beginUpload();
     try {
-      const res = await fetch("/api/miaochuan/parse", {
-        method: "POST",
-        headers: { ...FETCH_HEADERS(), "Content-Type": "application/json" },
-        body: file,
+      const data = await uploadJsonFile<Preview>("/api/miaochuan/parse", file, {
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (seq === uploadSeqRef.current) setUploadProgress(p);
+        },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error?.message || "解析 JSON 失败");
-      setPreview(data as Preview);
+      if (seq !== uploadSeqRef.current) return;
+      setPreview(data);
     } catch (e: any) {
-      toast.error(e.message || "解析 JSON 失败");
-      setImportFile(null);
-      if (fileRef.current) fileRef.current.value = "";
+      if (controller.signal.aborted) {
+        if (seq === uploadSeqRef.current) toast.message("已取消上传");
+      } else {
+        toast.error(e.message || "解析 JSON 失败");
+      }
+      if (seq === uploadSeqRef.current) {
+        setImportFile(null);
+        if (fileRef.current) fileRef.current.value = "";
+      }
     } finally {
-      setPreviewLoading(false);
+      if (seq === uploadSeqRef.current) {
+        uploadAbortRef.current = null;
+        setUploadProgress(null);
+        setPreviewLoading(false);
+      }
     }
   };
 
@@ -615,6 +687,7 @@ export default function Miaochuan() {
       return;
     }
     setSubmitting(true);
+    const { controller, seq } = beginUpload();
     try {
       const qs = new URLSearchParams({
         targetDirId: importDir.id,
@@ -626,19 +699,52 @@ export default function Miaochuan() {
         const n = Math.min(200, Math.max(1, Number(sampleCount) || 20));
         qs.set("sampleCount", String(n));
       }
-      const res = await fetch(`/api/miaochuan/import?${qs.toString()}`, {
-        method: "POST",
-        headers: { ...FETCH_HEADERS(), "Content-Type": "application/json" },
-        body: importFile,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error?.message || "启动任务失败");
+      let data: { job: Job } | null = null;
+      const uploadId = preview?.uploadId;
+      if (uploadId) {
+        // 复用预览阶段上传的临时文件，避免重复上传整个文件
+        qs.set("uploadId", uploadId);
+        setUploadProgress(100);
+        try {
+          data = await api<{ job: Job }>(`/api/miaochuan/import?${qs.toString()}`, {
+            method: "POST",
+            signal: controller.signal,
+            timeoutMs: 300000,
+          });
+        } catch (err: any) {
+          if (controller.signal.aborted) throw err;
+          if (!String(err?.message || "").includes("上传缓存")) throw err;
+          qs.delete("uploadId");
+        }
+      }
+      if (!data) {
+        data = await uploadJsonFile<{ job: Job }>(
+          `/api/miaochuan/import?${qs.toString()}`,
+          importFile,
+          {
+            signal: controller.signal,
+            onProgress: (p) => {
+              if (seq === uploadSeqRef.current) setUploadProgress(p);
+            },
+          },
+        );
+      }
+      if (seq !== uploadSeqRef.current) return;
+      setPreview((prev) => (prev ? { ...prev, uploadId: undefined } : prev));
       toast.success(sample ? "已开始抽样试跑" : "已开始导入");
       if (data?.job?.id) setFocusJobId(data.job.id);
     } catch (e: any) {
-      toast.error(e.message || "启动任务失败");
+      if (controller.signal.aborted) {
+        if (seq === uploadSeqRef.current) toast.message("已取消上传");
+      } else {
+        toast.error(e.message || "启动任务失败");
+      }
     } finally {
-      setSubmitting(false);
+      if (seq === uploadSeqRef.current) {
+        uploadAbortRef.current = null;
+        setUploadProgress(null);
+        setSubmitting(false);
+      }
     }
   };
 
@@ -680,9 +786,9 @@ export default function Miaochuan() {
           </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="import" className="space-y-6">
+        <TabsContent value="import" forceMount className="space-y-6">
           <Card className="space-y-5 p-6">
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div className="space-y-2">
                 <Label>JSON 文件</Label>
                 <input
@@ -709,6 +815,30 @@ export default function Miaochuan() {
                     </span>
                   )}
                 </div>
+                {(previewLoading || submitting) && uploadProgress !== null && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <div className="h-1.5 w-32 overflow-hidden rounded-full bg-white/70">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 transition-all"
+                        style={{ width: `${uploadProgress}%` }}
+                      />
+                    </div>
+                    <span>
+                      {uploadProgress < 100
+                        ? `上传中 ${uploadProgress}%`
+                        : submitting
+                          ? "上传完成，正在启动任务…"
+                          : "上传完成，正在解析…"}
+                    </span>
+                    <button
+                      type="button"
+                      className="font-medium text-rose-600 hover:underline"
+                      onClick={() => uploadAbortRef.current?.abort()}
+                    >
+                      取消上传
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="space-y-2">
                 <Label>存放目录</Label>
@@ -756,7 +886,7 @@ export default function Miaochuan() {
                           ? "Base62 etag"
                           : "HEX MD5 etag"}
                   </span>
-                  {preview.commonPath && <span className="truncate">commonPath：{preview.commonPath}</span>}
+                  {preview.commonPath && <span className="min-w-0 max-w-full truncate">commonPath：{preview.commonPath}</span>}
                 </div>
                 {preview.skippedFiles > 0 && preview.skippedSamples.length > 0 && (
                   <div className="space-y-1 rounded-2xl border border-amber-200/70 bg-amber-50/60 p-3 text-xs text-amber-800">
@@ -796,7 +926,7 @@ export default function Miaochuan() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="export" className="space-y-6">
+        <TabsContent value="export" forceMount className="space-y-6">
           <Card className="space-y-5 p-6">
             <div className="max-w-xl space-y-2">
               <Label>云盘目录</Label>
