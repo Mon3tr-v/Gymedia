@@ -40,7 +40,12 @@ const TabsContent = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <TabsPrimitive.Content
     ref={ref}
-    className={cn("mt-5 focus-visible:outline-none", className)}
+    className={cn(
+      // forceMount 保留非激活 Tab 的组件状态（草稿不丢失），但 Radix 在 forceMount 下不会自动加 hidden，
+      // 需按 data-state 显式隐藏未激活内容，避免所有 Tab 同时展示。
+      "mt-5 focus-visible:outline-none data-[state=inactive]:hidden",
+      className,
+    )}
     {...props}
   />
 ));
