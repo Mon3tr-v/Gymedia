@@ -691,6 +691,11 @@ pub struct TvDetail {
     #[serde(default)]
     pub first_air_date: Option<String>,
     #[serde(default)]
+    pub last_air_date: Option<String>,
+    /// TMDB 剧集状态，如 Returning Series / Ended / Canceled / In Production / Planned。
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
     pub vote_average: Option<f64>,
     #[serde(default = "Vec::new")]
     pub seasons: Vec<SeasonSummary>,

@@ -948,6 +948,79 @@ fn released_on(air: Option<NaiveDate>, today: NaiveDate) -> bool {
     matches!(air, Some(d) if d <= today)
 }
 
+/// 剧集级发布判定上下文：用于处理 TMDB 部分旧剧集缺失 `air_date` 的情况。
+#[derive(Debug, Clone, Copy)]
+struct TvReleaseInfo<'a> {
+    status: &'a str,
+    first_air_date: Option<&'a str>,
+    last_air_date: Option<&'a str>,
+    max_regular_season: i32,
+}
+
+impl<'a> TvReleaseInfo<'a> {
+    fn from_detail(tv: &'a TvDetail) -> Self {
+        let max_regular_season = tv
+            .seasons
+            .iter()
+            .filter(|s| s.season_number > 0)
+            .map(|s| s.season_number)
+            .max()
+            .unwrap_or(0);
+        Self {
+            status: tv.status.as_str(),
+            first_air_date: tv.first_air_date.as_deref(),
+            last_air_date: tv.last_air_date.as_deref(),
+            max_regular_season,
+        }
+    }
+
+    fn parse_date_str(value: Option<&str>) -> Option<NaiveDate> {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
+    }
+
+    /// 已完结/已取消且已有播出记录的剧集：TMDB 缺失单集播出日期时按已播出处理，
+    /// 避免老剧的缺失集被误判为「未播出」而绕过完整度检查。
+    fn ended_and_aired(&self, today: NaiveDate) -> bool {
+        let status = self.status.trim().to_ascii_lowercase();
+        if !matches!(status.as_str(), "ended" | "canceled" | "cancelled") {
+            return false;
+        }
+        let anchor = Self::parse_date_str(self.last_air_date)
+            .or_else(|| Self::parse_date_str(self.first_air_date));
+        matches!(anchor, Some(d) if d <= today)
+    }
+
+    /// 返回 `(released, from_explicit_air_date)`：
+    /// - 有明确 `air_date`：仅当日期不晚于今天才算已播出；
+    /// - 无 `air_date`：已完结剧集（且已开播）按已播出处理；连载剧仅对非最新一季且季已开播的历史季回退为已播出，
+    ///   最新一季/特别篇的未知日期仍按未播出处理，避免把未定档新集误计为缺失。
+    fn episode_release(
+        &self,
+        season_number: i32,
+        episode_air: Option<NaiveDate>,
+        season_air: Option<NaiveDate>,
+        today: NaiveDate,
+    ) -> (bool, bool) {
+        if let Some(d) = episode_air {
+            return (d <= today, true);
+        }
+        if self.ended_and_aired(today) {
+            return (true, false);
+        }
+        if season_number > 0
+            && self.max_regular_season > 0
+            && season_number < self.max_regular_season
+            && matches!(season_air, Some(d) if d <= today)
+        {
+            return (true, false);
+        }
+        (false, false)
+    }
+}
+
 pub async fn sync_tv_items(
     state: &AppState,
     tctx: &TmdbSyncCtx<'_>,
@@ -955,7 +1028,7 @@ pub async fn sync_tv_items(
     tv: &TvDetail,
 ) -> AppResult<SyncSummary> {
     if let Some(group) = resolve_episode_group(tctx, tv).await {
-        return sync_tv_items_from_group(state, tctx, work_id, &group).await;
+        return sync_tv_items_from_group(state, tctx, work_id, tv, &group).await;
     }
     sync_tv_items_standard(state, tctx, work_id, tv).await
 }
@@ -964,17 +1037,25 @@ async fn sync_tv_items_from_group(
     state: &AppState,
     tctx: &TmdbSyncCtx<'_>,
     work_id: i64,
+    tv: &TvDetail,
     group: &EpisodeGroupDetail,
 ) -> AppResult<SyncSummary> {
     let mut summary = SyncSummary::default();
     let existing = get_items(&state.pool, work_id).await?;
     let wanted = build_group_items(group);
+    let release_info = TvReleaseInfo::from_detail(tv);
     let mut matched: HashSet<i64> = HashSet::new();
     // 所有条目写入（更新/新增/清理）放在同一事务内，避免中途失败留下半同步条目。
     let mut tx = state.pool.begin().await?;
     for ge in &wanted {
         let air = ge.air_date;
-        let released_now = released_on(air, tctx.today);
+        let season_air = tv
+            .seasons
+            .iter()
+            .find(|s| s.season_number == ge.season)
+            .and_then(|s| tmdb::parse_date(&s.air_date));
+        let (released_now, explicit_release) =
+            release_info.episode_release(ge.season, air, season_air, tctx.today);
         let title = ge.title.clone();
         let label = format!("S{:02}E{:02} {}", ge.season, ge.episode, title);
         if let Some(item) = existing.iter().find(|i| {
@@ -983,8 +1064,8 @@ async fn sync_tv_items_from_group(
                 && i.episode_number == Some(ge.episode)
         }) {
             matched.insert(item.id);
-            let newly = !item.released && released_now;
-            let released = if air.is_none() { false } else { item.released || released_now };
+            let newly = !item.released && explicit_release;
+            let released = item.released || released_now;
             if newly
                 || item.tmdb_id != Some(ge.tmdb_episode_id)
                 || item.title != title
@@ -1053,8 +1134,9 @@ async fn sync_tv_items_standard(
 ) -> AppResult<SyncSummary> {
     let mut summary = SyncSummary::default();
     let existing = get_items(&state.pool, work_id).await?;
+    let release_info = TvReleaseInfo::from_detail(tv);
     // 先完成 TMDB 网络请求（不持有数据库事务），再一次性事务写入条目。
-    let mut episodes: Vec<(i32, i64, i32, String, Option<NaiveDate>, bool)> = Vec::new();
+    let mut episodes: Vec<(i32, i64, i32, String, Option<NaiveDate>, bool, bool)> = Vec::new();
     for season in &tv.seasons {
         let sn = season.season_number;
         let sd = match tctx.tmdb.season_detail(tv.id, sn).await {
@@ -1064,27 +1146,37 @@ async fn sync_tv_items_standard(
                 continue;
             }
         };
+        let season_air = tmdb::parse_date(&season.air_date);
         for ep in &sd.episodes {
             let air = tmdb::parse_date(&ep.air_date);
-            let released_now = released_on(air, tctx.today);
+            let (released_now, explicit_release) =
+                release_info.episode_release(sn, air, season_air, tctx.today);
             let title = if ep.name.trim().is_empty() {
                 format!("第{}集", ep.episode_number)
             } else {
                 ep.name.trim().to_string()
             };
-            episodes.push((sn, ep.id, ep.episode_number, title, air, released_now));
+            episodes.push((
+                sn,
+                ep.id,
+                ep.episode_number,
+                title,
+                air,
+                released_now,
+                explicit_release,
+            ));
         }
     }
     let mut tx = state.pool.begin().await?;
-    for (sn, ep_id, ep_num, title, air, released_now) in &episodes {
+    for (sn, ep_id, ep_num, title, air, released_now, explicit_release) in &episodes {
         let label = format!("S{sn:02}E{ep_num:02} {title}");
         if let Some(item) = existing.iter().find(|i| {
             i.kind == "episode"
                 && i.season_number == Some(*sn)
                 && i.episode_number == Some(*ep_num)
         }) {
-            let newly = !item.released && *released_now;
-            let released = if air.is_none() { false } else { item.released || *released_now };
+            let newly = !item.released && *explicit_release;
+            let released = item.released || *released_now;
             if newly
                 || item.tmdb_id != Some(*ep_id)
                 || item.title != *title
@@ -1461,6 +1553,53 @@ mod tests {
         assert!(!released_on(NaiveDate::from_ymd_opt(2026, 12, 24), today));
         assert!(released_on(NaiveDate::from_ymd_opt(2026, 12, 23), today));
         assert!(released_on(NaiveDate::from_ymd_opt(2024, 4, 9), today));
+    }
+
+    #[test]
+    fn missing_episode_air_date_uses_tv_status_and_historical_season_fallback() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let past = NaiveDate::from_ymd_opt(1998, 3, 25).unwrap();
+        let future = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+
+        // 已完结老剧：单集 air_date 缺失时按已播出处理，但不视为“新播出”触发提醒。
+        let ended = TvReleaseInfo {
+            status: "Ended",
+            first_air_date: Some("1998-03-25"),
+            last_air_date: Some("1998-06-10"),
+            max_regular_season: 1,
+        };
+        assert_eq!(ended.episode_release(1, None, Some(past), today), (true, false));
+        assert_eq!(ended.episode_release(1, Some(past), Some(past), today), (true, true));
+        assert_eq!(ended.episode_release(1, Some(future), Some(past), today), (false, true));
+
+        let canceled = TvReleaseInfo {
+            status: "Canceled",
+            first_air_date: Some("2020-01-01"),
+            last_air_date: Some("2020-02-01"),
+            max_regular_season: 1,
+        };
+        assert_eq!(canceled.episode_release(1, None, None, today), (true, false));
+
+        // 已完结但最后播出日在未来：仍按未播出处理。
+        let ending = TvReleaseInfo {
+            status: "Ended",
+            first_air_date: Some("2026-01-01"),
+            last_air_date: Some("2027-01-01"),
+            max_regular_season: 1,
+        };
+        assert_eq!(ending.episode_release(1, None, None, today), (false, false));
+
+        // 连载剧：历史季已开播时缺失日期回退为已播出；最新一季与特别篇保守按未播出。
+        let ongoing = TvReleaseInfo {
+            status: "Returning Series",
+            first_air_date: Some("2020-01-01"),
+            last_air_date: Some("2026-12-01"),
+            max_regular_season: 2,
+        };
+        assert_eq!(ongoing.episode_release(1, None, Some(past), today), (true, false));
+        assert_eq!(ongoing.episode_release(1, None, None, today), (false, false));
+        assert_eq!(ongoing.episode_release(2, None, Some(past), today), (false, false));
+        assert_eq!(ongoing.episode_release(0, None, Some(past), today), (false, false));
     }
 
     #[test]
