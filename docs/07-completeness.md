@@ -64,7 +64,7 @@ complete  = missing 为空
 
 - 忽略/取消忽略单条目：`POST /api/works/{id}/items/{itemId}/ignore { ignored }`
 - 忽略/取消忽略某季全部缺失集：`POST /api/works/{id}/seasons/{season}/ignore { ignored }`
-- 中转站确认入库：`POST /api/works/{id}/confirm`、`POST /api/works/confirm`（批量）；开启「入库后自动同步」时单作品入库后触发一次后台 STRM 同步，批量确认在整批所有作品处理完后统一触发一次
+- 中转站确认入库：`POST /api/works/{id}/confirm`、`POST /api/works/confirm`（批量）；开启「入库后自动同步」时，每个作品入库成功后立即进入按作品增量 STRM 队列（后台串行生成该作品 STRM，不做全量扫描），批量确认不再等整批结束后统一全量同步
 - 手动刷新：`POST /api/works/refresh`
 
 ## 7. 代码位置

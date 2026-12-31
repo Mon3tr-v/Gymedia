@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt;
 use crate::ass_fonts::{self, CloudFontAsset, FontLibrary};
 use crate::error::{AppError, AppResult};
 use crate::media::{is_sample_name, is_video_ext, subtitle};
+use crate::models::kind_root_dir;
 use crate::settings::{self, StrmSettings, StrmSource};
 use crate::state::AppState;
 
@@ -340,7 +341,8 @@ struct StrmRow {
 }
 
 pub async fn status(state: &AppState) -> Value {
-    let running = state.strm_running.load(Ordering::SeqCst);
+    let running = state.strm_running.load(Ordering::SeqCst)
+        || state.strm_work_pending.load(Ordering::SeqCst) > 0;
     let last = settings::get_raw(&state.pool, "strm_status")
         .await
         .ok()
@@ -356,16 +358,83 @@ pub fn auto_sync_ready(cfg: &StrmSettings) -> bool {
         && !cfg.base_url.trim().is_empty()
 }
 
-/// 作品确认入库后调用：若开启「入库后自动同步」则后台启动一次 STRM 同步（同步内容跟随已保存的同步内容开关）。
-/// 返回是否成功启动；已有同步进行中时返回 false。
-pub async fn spawn_library_auto_sync(state: &AppState) -> bool {
+/// 作品确认入库后调用：若开启「入库后自动同步」则把该作品加入按作品增量生成 STRM 的串行队列。
+/// 返回是否成功入队（不触发全量源目录扫描）。
+pub async fn schedule_work_auto_sync(state: &AppState, work_id: i64) -> bool {
     let Ok(cfg) = settings::load_strm(&state.pool, &state.crypto_keys).await else {
         return false;
     };
     if !auto_sync_ready(&cfg) {
         return false;
     }
-    spawn_sync(state.clone())
+    state.strm_work_pending.fetch_add(1, Ordering::SeqCst);
+    if state.strm_work_tx.send(work_id).is_err() {
+        state.strm_work_pending.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// 入库后按作品增量生成 STRM 的后台串行队列 worker。
+pub fn spawn_work_sync_worker(
+    state: AppState,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<i64>,
+) {
+    tokio::spawn(async move {
+        use futures::FutureExt;
+        while let Some(work_id) = rx.recv().await {
+            let outcome = async {
+                let _op_guard = state.strm_op_lock.lock().await;
+                std::panic::AssertUnwindSafe(run_work_sync(&state, work_id))
+                    .catch_unwind()
+                    .await
+            }
+            .await;
+            state.strm_work_pending.fetch_sub(1, Ordering::SeqCst);
+            let payload = match outcome {
+                Ok(Ok(Some((title, stats)))) => json!({
+                    "ok": stats.error_count == 0,
+                    "finishedAt": Utc::now().to_rfc3339(),
+                    "message": if stats.error_count == 0 {
+                        format!("《{title}》STRM 已生成")
+                    } else {
+                        format!("《{title}》STRM 生成完成，但有 {} 个错误", stats.error_count)
+                    },
+                    "workId": work_id,
+                    "stats": stats,
+                }),
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) => {
+                    tracing::warn!("work {work_id} strm sync failed: {e}");
+                    json!({
+                        "ok": false,
+                        "finishedAt": Utc::now().to_rfc3339(),
+                        "message": format!("作品 #{work_id} STRM 生成失败：{e}"),
+                        "workId": work_id,
+                    })
+                }
+                Err(payload) => {
+                    let detail = panic_detail(payload.as_ref());
+                    tracing::error!("work {work_id} strm sync panicked: {detail}");
+                    json!({
+                        "ok": false,
+                        "finishedAt": Utc::now().to_rfc3339(),
+                        "message": format!("作品 #{work_id} STRM 生成异常中断：{detail}"),
+                        "workId": work_id,
+                    })
+                }
+            };
+            let _ = settings::set_raw(&state.pool, "strm_status", payload).await;
+        }
+    });
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
 }
 
 /// RAII guard：任务退出（正常返回或 panic unwind）都会把 `strm_running` 复位。
@@ -377,8 +446,11 @@ impl Drop for RunningFlagGuard {
     }
 }
 
-/// Starts a background sync if none is running. Returns false when already running.
+/// Starts a background full sync if none is running/pending. Returns false when busy.
 pub fn spawn_sync(state: AppState) -> bool {
+    if state.strm_work_pending.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
     if state
         .strm_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -387,6 +459,7 @@ pub fn spawn_sync(state: AppState) -> bool {
         return false;
     }
     tokio::spawn(async move {
+        let _op_guard = state.strm_op_lock.lock().await;
         let _running_guard = RunningFlagGuard(state.strm_running.clone());
         use futures::FutureExt;
         let outcome = std::panic::AssertUnwindSafe(run_sync(&state))
@@ -405,11 +478,7 @@ pub fn spawn_sync(state: AppState) -> bool {
                 "message": e.to_string(),
             }),
             Err(payload) => {
-                let detail = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
+                let detail = panic_detail(payload.as_ref());
                 tracing::error!("strm sync panicked: {detail}");
                 json!({
                     "ok": false,
@@ -444,33 +513,7 @@ pub async fn run_sync(state: &AppState) -> AppResult<SyncStats> {
         .map_err(|e| AppError::internal(format!("创建 STRM 输出目录失败：{e}")))?;
 
     let mut stats = SyncStats::default();
-    let mut font_lib = if cfg.embed_ass_fonts {
-        let local_font: Option<PathBuf> = if cfg.local_font_dir.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(cfg.local_font_dir.trim()))
-        };
-        let data_dir = PathBuf::from(&cfg.data_dir);
-        // 字体目录扫描与字体元数据解析均为阻塞文件 IO/CPU 操作，放入 blocking 线程池避免卡住 runtime。
-        let (lib, scan_res) = tokio::task::spawn_blocking(move || {
-            let mut lib = FontLibrary::new(&data_dir, local_font.as_deref());
-            let res = lib.scan_local();
-            (lib, res)
-        })
-        .await
-        .map_err(|e| AppError::internal(format!("扫描本地字体目录任务异常：{e}")))?;
-        match scan_res {
-            Ok(n) => {
-                if n > 0 {
-                    tracing::info!("strm: loaded {n} local fonts for ASS embedding");
-                }
-            }
-            Err(e) => stats.push_error(format!("扫描本地字体目录失败：{e}")),
-        }
-        Some(lib)
-    } else {
-        None
-    };
+    let mut font_lib = build_font_library(&cfg, &mut stats).await?;
     let mut active: HashSet<String> = HashSet::new();
     for src in &cfg.sources {
         active.insert(src.id.clone());
@@ -503,16 +546,359 @@ pub async fn run_sync(state: &AppState) -> AppResult<SyncStats> {
     Ok(stats)
 }
 
+fn normalize_cloud_path(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    if s.is_empty() {
+        return "/".to_string();
+    }
+    if !s.starts_with('/') {
+        s.insert(0, '/');
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// 计算已入库作品在某个 STRM 源目录下的相对路径（如 `TV Shows/分类/作品目录`）。
+/// 源目录可以是 library 目录本身、其祖先目录（如云盘根目录）或其中的子目录。
+pub fn work_rel_path_in_source(
+    library_id: &str,
+    library_path: &str,
+    source_id: &str,
+    source_path: &str,
+    kind: &str,
+    category: &str,
+    folder_name: &str,
+) -> Option<String> {
+    let folder_name = folder_name.trim();
+    if folder_name.is_empty() {
+        return None;
+    }
+    let mut segments = vec![kind_root_dir(kind).to_string()];
+    let category = category.trim();
+    if !category.is_empty() {
+        segments.push(category.to_string());
+    }
+    segments.push(folder_name.to_string());
+    let work_rel = segments.join("/");
+    let lib_base = normalize_cloud_path(library_path);
+    let src_base = normalize_cloud_path(source_path);
+    if source_id == library_id || src_base == lib_base {
+        return Some(work_rel);
+    }
+    let full = if lib_base == "/" {
+        format!("/{work_rel}")
+    } else {
+        format!("{lib_base}/{work_rel}")
+    };
+    if src_base == "/" {
+        return Some(full.trim_start_matches('/').to_string());
+    }
+    let prefix = format!("{src_base}/");
+    full.strip_prefix(&prefix)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 入库后按作品增量生成 STRM：只读取该作品云盘目录，不扫描整个源目录。
+/// 返回 `Ok(None)` 表示作品已不在媒体库/已删除或没有可处理源目录。
+pub async fn run_work_sync(
+    state: &AppState,
+    work_id: i64,
+) -> AppResult<Option<(String, SyncStats)>> {
+    let work = crate::pipeline::works::get_work(&state.pool, work_id).await?;
+    if work.status != "library" {
+        return Ok(None);
+    }
+    let Some(folder_id) = work
+        .folder_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let cfg = settings::load_strm(&state.pool, &state.crypto_keys).await?;
+    if cfg.sources.is_empty() {
+        return Ok(None);
+    }
+    if cfg.base_url.trim().is_empty() {
+        return Err(AppError::bad("请先填写外部访问地址"));
+    }
+    let dirs = settings::load_directories(&state.pool).await?;
+    let Some(library) = dirs.library.as_ref() else {
+        return Ok(None);
+    };
+    let strm_root = PathBuf::from(&cfg.data_dir).join("strm");
+    tokio::fs::create_dir_all(&strm_root)
+        .await
+        .map_err(|e| AppError::internal(format!("创建 STRM 输出目录失败：{e}")))?;
+
+    let mut stats = SyncStats::default();
+    let mut font_lib = build_font_library(&cfg, &mut stats).await?;
+    if let Some(lib) = font_lib.as_mut() {
+        let mut root_fonts = Vec::new();
+        for src in &cfg.sources {
+            collect_source_root_fonts(state, src, &mut root_fonts).await;
+        }
+        lib.add_cloud_fonts(root_fonts);
+    }
+
+    for src in &cfg.sources {
+        let Some(rel) = work_rel_path_in_source(
+            &library.id,
+            &library.path,
+            &src.id,
+            &src.path,
+            &work.kind,
+            &work.category,
+            &work.folder_name,
+        ) else {
+            continue;
+        };
+        stats.sources += 1;
+        let out_root = strm_root.join(&src.name);
+        let Some(work_out_dir) = safe_join(&out_root, &rel) else {
+            stats.push_error(format!("[{}] 非法作品路径：{rel}", src.name));
+            continue;
+        };
+        match sync_work_under_source(
+            state,
+            &cfg,
+            src,
+            folder_id,
+            &rel,
+            &out_root,
+            &strm_root,
+            font_lib.as_mut(),
+            &mut stats,
+        )
+        .await
+        {
+            Ok(true) => {
+                cleanup_work_orphans(state, &work_out_dir, &mut stats).await;
+                remove_empty_subdirs_async(&work_out_dir).await;
+            }
+            Ok(false) => {}
+            Err(e) => stats.push_error(format!("[{}] {e}", src.name)),
+        }
+    }
+    if stats.sources == 0 {
+        stats.push_error(format!(
+            "《{}》的作品目录不在任何已配置的 STRM 源目录下",
+            work.title
+        ));
+    }
+    Ok(Some((work.title, stats)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_work_under_source(
+    state: &AppState,
+    cfg: &StrmSettings,
+    src: &StrmSource,
+    work_folder_id: &str,
+    rel_path: &str,
+    out_root: &Path,
+    strm_root: &Path,
+    font_lib: Option<&mut FontLibrary>,
+    stats: &mut SyncStats,
+) -> Result<bool, String> {
+    let (desired_list, listing_ok, cloud_fonts) =
+        collect_desired_from(state, cfg, src, work_folder_id, rel_path, stats).await;
+    apply_desired(
+        state,
+        cfg,
+        src,
+        out_root,
+        strm_root,
+        font_lib,
+        desired_list,
+        listing_ok,
+        cloud_fonts,
+        Some(rel_path),
+        stats,
+    )
+    .await?;
+    Ok(listing_ok)
+}
+
+/// 只清理该作品本地目录内的残留元数据/空目录，不触碰其他作品或源目录。
+async fn cleanup_work_orphans(state: &AppState, work_dir: &Path, stats: &mut SyncStats) {
+    if !work_dir.is_dir() {
+        return;
+    }
+    let rows: Vec<String> = match sqlx::query_scalar("SELECT local_path FROM strm_files")
+        .fetch_all(&state.pool)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            stats.push_error(format!("读取 STRM 索引失败，跳过作品元数据清理：{e}"));
+            return;
+        }
+    };
+    let tracked: HashSet<PathBuf> = rows.into_iter().map(PathBuf::from).collect();
+    let dir = work_dir.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = 0usize;
+        let sweep_dir = dir.clone();
+        let managed: HashSet<PathBuf> = [dir].into_iter().collect();
+        let _ = sweep_orphans(&sweep_dir, &tracked, &managed, &mut removed);
+        removed
+    })
+    .await
+    .unwrap_or(0);
+    stats.removed += removed;
+}
+
+async fn collect_source_root_fonts(
+    state: &AppState,
+    src: &StrmSource,
+    out: &mut Vec<CloudFontAsset>,
+) {
+    let entries = match state.guangya.list_all(&src.id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                "strm: list source root for cloud fonts failed ({}): {e}",
+                src.name
+            );
+            return;
+        }
+    };
+    let root_is_fonts = src
+        .path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .map(|s| s.eq_ignore_ascii_case("fonts"))
+        .unwrap_or(false);
+    if root_is_fonts {
+        collect_cloud_fonts_dir(state, &src.id, out).await;
+    }
+    for e in entries {
+        if e.is_dir && e.file_name.eq_ignore_ascii_case("fonts") {
+            collect_cloud_fonts_dir(state, &e.file_id, out).await;
+        }
+    }
+}
+
+/// 仅在 `Fonts` 目录子树内递归收集字体文件，避免为按作品增量同步扫描整个源目录。
+async fn collect_cloud_fonts_dir(state: &AppState, root_id: &str, out: &mut Vec<CloudFontAsset>) {
+    let mut stack: Vec<(String, usize)> = vec![(root_id.to_string(), 0)];
+    while let Some((dir_id, depth)) = stack.pop() {
+        if depth > 16 {
+            continue;
+        }
+        let entries = match state.guangya.list_all(&dir_id).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("strm: list cloud font dir {dir_id} failed: {e}");
+                continue;
+            }
+        };
+        for f in entries {
+            if f.is_dir {
+                if !f.file_name.starts_with('.') {
+                    stack.push((f.file_id.clone(), depth + 1));
+                }
+                continue;
+            }
+            if f.file_name.contains('/') {
+                continue;
+            }
+            let ext = subtitle::ext_of(&f.file_name);
+            if subtitle::FONT_EXTS.contains(&ext.as_str()) {
+                out.push(CloudFontAsset {
+                    file_id: f.file_id.clone(),
+                    file_name: f.file_name.clone(),
+                    size: f.file_size,
+                });
+            }
+        }
+    }
+}
+
+async fn build_font_library(
+    cfg: &StrmSettings,
+    stats: &mut SyncStats,
+) -> AppResult<Option<FontLibrary>> {
+    if !cfg.embed_ass_fonts {
+        return Ok(None);
+    }
+    let local_font: Option<PathBuf> = if cfg.local_font_dir.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(cfg.local_font_dir.trim()))
+    };
+    let data_dir = PathBuf::from(&cfg.data_dir);
+    // 字体目录扫描与字体元数据解析均为阻塞文件 IO/CPU 操作，放入 blocking 线程池避免卡住 runtime。
+    let (lib, scan_res) = tokio::task::spawn_blocking(move || {
+        let mut lib = FontLibrary::new(&data_dir, local_font.as_deref());
+        let res = lib.scan_local();
+        (lib, res)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("扫描本地字体目录任务异常：{e}")))?;
+    match scan_res {
+        Ok(n) => {
+            if n > 0 {
+                tracing::info!("strm: loaded {n} local fonts for ASS embedding");
+            }
+        }
+        Err(e) => stats.push_error(format!("扫描本地字体目录失败：{e}")),
+    }
+    Ok(Some(lib))
+}
+
 async fn sync_source(
     state: &AppState,
     cfg: &StrmSettings,
     src: &StrmSource,
     out_root: &Path,
     strm_root: &Path,
-    mut font_lib: Option<&mut FontLibrary>,
+    font_lib: Option<&mut FontLibrary>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let (desired_list, listing_ok, cloud_fonts) = collect_desired(state, cfg, src, stats).await;
+    apply_desired(
+        state,
+        cfg,
+        src,
+        out_root,
+        strm_root,
+        font_lib,
+        desired_list,
+        listing_ok,
+        cloud_fonts,
+        None,
+        stats,
+    )
+    .await
+}
+
+/// 把收集到的期望文件写入本地目录与 `strm_files` 索引。
+/// `scope_prefix` 为 `Some(prefix)` 时只读取/清理该前缀下的索引（用于按作品增量同步），
+/// 为 `None` 时处理整个源目录（全量同步）。
+#[allow(clippy::too_many_arguments)]
+async fn apply_desired(
+    state: &AppState,
+    cfg: &StrmSettings,
+    src: &StrmSource,
+    out_root: &Path,
+    strm_root: &Path,
+    mut font_lib: Option<&mut FontLibrary>,
+    desired_list: Vec<DesiredItem>,
+    listing_ok: bool,
+    cloud_fonts: Vec<CloudFontAsset>,
+    scope_prefix: Option<&str>,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
     if let Some(lib) = font_lib.as_deref_mut() {
         lib.add_cloud_fonts(cloud_fonts);
     }
@@ -523,11 +909,20 @@ async fn sync_source(
         desired_map.insert(item.rel_path.clone(), item);
     }
 
-    let existing_rows: Vec<StrmRow> = sqlx::query_as("SELECT * FROM strm_files WHERE source_id = $1")
-        .bind(&src.id)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| format!("读取本地 STRM 索引失败：{e}"))?;
+    let existing_rows: Vec<StrmRow> = if let Some(prefix) = scope_prefix {
+        sqlx::query_as("SELECT * FROM strm_files WHERE source_id = $1 AND starts_with(rel_path, $2)")
+            .bind(&src.id)
+            .bind(format!("{prefix}/"))
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| format!("读取本地 STRM 索引失败：{e}"))?
+    } else {
+        sqlx::query_as("SELECT * FROM strm_files WHERE source_id = $1")
+            .bind(&src.id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| format!("读取本地 STRM 索引失败：{e}"))?
+    };
     let mut existing: HashMap<String, StrmRow> = existing_rows
         .into_iter()
         .map(|r| (r.rel_path.clone(), r))
@@ -710,10 +1105,22 @@ async fn collect_desired(
     source: &StrmSource,
     stats: &mut SyncStats,
 ) -> (Vec<DesiredItem>, bool, Vec<CloudFontAsset>) {
+    collect_desired_from(state, cfg, source, &source.id, "", stats).await
+}
+
+/// 递归收集某个云盘子树内的期望文件；`base_rel` 为该子树根在源目录内的相对路径。
+async fn collect_desired_from(
+    state: &AppState,
+    cfg: &StrmSettings,
+    source: &StrmSource,
+    root_id: &str,
+    base_rel: &str,
+    stats: &mut SyncStats,
+) -> (Vec<DesiredItem>, bool, Vec<CloudFontAsset>) {
     let mut out: Vec<DesiredItem> = Vec::new();
     let mut fonts: Vec<CloudFontAsset> = Vec::new();
     let mut listing_ok = true;
-    let mut stack: Vec<(String, String, bool)> = vec![(source.id.clone(), String::new(), false)];
+    let mut stack: Vec<(String, String, bool)> = vec![(root_id.to_string(), base_rel.to_string(), false)];
 
     while let Some((dir_id, rel_dir, parent_in_fonts)) = stack.pop() {
         let entries = match state.guangya.list_all(&dir_id).await {
@@ -1366,6 +1773,69 @@ mod tests {
         cfg.auto_sync_library = true;
         cfg.base_url = "  ".into();
         assert!(!auto_sync_ready(&cfg));
+    }
+
+    #[test]
+    fn work_rel_path_in_source_handles_library_ancestor_and_subdir_sources() {
+        let folder = "苍天有泪 (1998) [tmdb-107733]";
+        assert_eq!(
+            work_rel_path_in_source(
+                "lib-id",
+                "/来自：媒体库/library",
+                "lib-id",
+                "/来自：媒体库/library",
+                "tv",
+                "华语剧集",
+                folder,
+            ),
+            Some(format!("TV Shows/华语剧集/{folder}"))
+        );
+        assert_eq!(
+            work_rel_path_in_source(
+                "lib-id",
+                "/来自：媒体库/library",
+                "lib-id",
+                "/来自：媒体库/library/",
+                "movie",
+                "  ",
+                "电影 (2024) [1]",
+            ),
+            Some("Movies/电影 (2024) [1]".to_string())
+        );
+        // 源目录为 library 的祖先（例如云盘根目录）时，相对路径包含 library 这段目录名。
+        assert_eq!(
+            work_rel_path_in_source(
+                "lib-id",
+                "/来自：媒体库/library",
+                "root-id",
+                "/来自：媒体库",
+                "tv",
+                "华语剧集",
+                folder,
+            ),
+            Some(format!("library/TV Shows/华语剧集/{folder}"))
+        );
+        // 源目录为 library 的子目录时，相对路径从该子目录开始。
+        assert_eq!(
+            work_rel_path_in_source(
+                "lib-id",
+                "/lib",
+                "sub-id",
+                "/lib/TV Shows",
+                "tv",
+                "华语剧集",
+                folder,
+            ),
+            Some(format!("华语剧集/{folder}"))
+        );
+        assert_eq!(
+            work_rel_path_in_source("lib-id", "/lib", "other-id", "/other", "tv", "剧集", folder),
+            None
+        );
+        assert_eq!(
+            work_rel_path_in_source("lib-id", "/lib", "lib-id", "/lib", "tv", "", "  "),
+            None
+        );
     }
 
     #[test]

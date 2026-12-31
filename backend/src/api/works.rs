@@ -352,7 +352,7 @@ pub async fn confirm(State(state): State<AppState>, Path(id): Path<i64>) -> AppR
             let _gate = st.cloud_write_gate.clone().acquire_owned().await.ok();
             ops::update_job(&st, &jid, |j| j.current = "正在移入媒体库并清理空目录…".into()).await;
             match works::confirm_work(&st, id).await {
-                Ok(w) => {
+                Ok((w, strm_queued)) => {
                     ops::update_job(&st, &jid, |j| {
                         j.processed = 1;
                         j.succeeded = 1;
@@ -363,7 +363,7 @@ pub async fn confirm(State(state): State<AppState>, Path(id): Path<i64>) -> AppR
                         &jid,
                         "success",
                         format!("《{}》已移入媒体库", w.title),
-                        json!({ "workId": id, "title": w.title }),
+                        json!({ "workId": id, "title": w.title, "strmQueued": strm_queued }),
                     )
                     .await;
                 }
@@ -438,6 +438,7 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
     let _gate = state.cloud_write_gate.clone().acquire_owned().await.ok();
     let mut succeeded: Vec<Value> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
+    let mut strm_queued: i64 = 0;
     for (i, id) in ids.iter().enumerate() {
         let title = works::get_work(&state.pool, *id)
             .await
@@ -447,9 +448,14 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
             j.current = format!("正在处理《{title}》…");
         })
         .await;
-        // 批量内每个作品只移动目录 + 局部清理；自动同步统一放在整批结束后触发一次
-        match works::confirm_work_without_auto_sync(&state, *id).await {
-            Ok(w) => succeeded.push(json!({ "id": id, "title": w.title })),
+        // 每个作品入库成功后立即加入自己的按作品增量 STRM 队列，不等整批结束、不做全量扫描
+        match works::confirm_work(&state, *id).await {
+            Ok((w, queued)) => {
+                if queued {
+                    strm_queued += 1;
+                }
+                succeeded.push(json!({ "id": id, "title": w.title }));
+            }
             Err(e) => failed.push(json!({ "id": id, "title": title, "message": e.to_string() })),
         }
         let processed = (i + 1) as i64;
@@ -465,11 +471,6 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
     }
     let sc = succeeded.len() as i64;
     let fc = failed.len() as i64;
-    let strm_sync_started = if !succeeded.is_empty() {
-        crate::strm::spawn_library_auto_sync(&state).await
-    } else {
-        false
-    };
     let status = ops::final_status(sc, fc);
     let first_err = failed
         .first()
@@ -488,7 +489,7 @@ async fn run_confirm_batch_job(state: AppState, job_id: String, ids: Vec<i64>) {
         &job_id,
         status,
         msg,
-        json!({ "succeeded": succeeded, "failed": failed, "strmSyncStarted": strm_sync_started }),
+        json!({ "succeeded": succeeded, "failed": failed, "strmQueued": strm_queued }),
     )
     .await;
 }

@@ -19,8 +19,14 @@ pub struct AppState {
     pub probe_token: String,
     /// 探测代理的本机基地址，例如 http://127.0.0.1:8080
     pub probe_base_url: String,
-    /// STRM 同步是否正在进行（防并发）
+    /// STRM 全量同步是否正在进行（防并发）
     pub strm_running: Arc<std::sync::atomic::AtomicBool>,
+    /// 串行化全量 STRM 同步与入库后按作品增量同步，避免并发改写 strm_files / 本地文件
+    pub strm_op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 入库后按作品增量生成 STRM 的串行队列发送端
+    pub strm_work_tx: tokio::sync::mpsc::UnboundedSender<i64>,
+    /// 排队或处理中的按作品 STRM 任务数
+    pub strm_work_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// JSON 秒传后台任务运行时状态（同一时刻只允许一个导入/导出任务）
     pub miaochuan: Arc<crate::miaochuan::MiaochuanRuntime>,
     /// 通用后台操作进度（确认入库/检查更新/删除/重试/重匹配等，前端右下角悬浮展示）

@@ -622,21 +622,12 @@ fn status_to_flow(status: &str) -> Option<FlowDir> {
 }
 
 /// User confirms a staging work → move folder from staging to library.
-/// 单作品确认默认在入库后触发一次 STRM 自动同步。
-pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<WorkRow> {
-    confirm_work_inner(state, work_id, true).await
+/// 入库成功后按作品增量生成 STRM（不触发全量源目录扫描）；返回 `(work, strm_queued)`。
+pub async fn confirm_work(state: &AppState, work_id: i64) -> AppResult<(WorkRow, bool)> {
+    confirm_work_inner(state, work_id).await
 }
 
-/// 批量确认入库使用：不在此处触发自动同步，由批次结束后统一触发一次。
-pub async fn confirm_work_without_auto_sync(state: &AppState, work_id: i64) -> AppResult<WorkRow> {
-    confirm_work_inner(state, work_id, false).await
-}
-
-async fn confirm_work_inner(
-    state: &AppState,
-    work_id: i64,
-    auto_sync: bool,
-) -> AppResult<WorkRow> {
+async fn confirm_work_inner(state: &AppState, work_id: i64) -> AppResult<(WorkRow, bool)> {
     let work = get_work(&state.pool, work_id).await?;
     if work.status != "staged" {
         return Err(AppError::conflict("只有中转站中的作品可以确认入库"));
@@ -708,11 +699,9 @@ async fn confirm_work_inner(
         Some(json!({ "workId": work_id })),
     )
     .await;
-    // 设置项「入库后自动同步」开启时，入库后后台触发一次 STRM 同步（内容跟随字幕/字体/音轨/NFO 开关）
-    if auto_sync {
-        let _ = crate::strm::spawn_library_auto_sync(state).await;
-    }
-    Ok(updated)
+    // 设置项「入库后自动同步」开启时，仅将该作品加入按作品增量生成 STRM 的串行队列（同步内容跟随各内容开关）
+    let strm_queued = crate::strm::schedule_work_auto_sync(state, work_id).await;
+    Ok((updated, strm_queued))
 }
 
 pub async fn set_item_ignored(

@@ -73,6 +73,7 @@ async fn main() {
         .expect("failed to bind TCP listener");
     let local_port = listener.local_addr().expect("listener local addr").port();
 
+    let (strm_work_tx, strm_work_rx) = tokio::sync::mpsc::unbounded_channel();
     let state = state::AppState {
         pool,
         redis,
@@ -83,12 +84,16 @@ async fn main() {
         probe_token: uuid::Uuid::new_v4().simple().to_string(),
         probe_base_url: format!("http://127.0.0.1:{local_port}"),
         strm_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        strm_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+        strm_work_tx,
+        strm_work_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         miaochuan: Arc::new(miaochuan::MiaochuanRuntime::default()),
         ops: Arc::new(ops::OperationManager::new()),
         dir_cache: Arc::new(pipeline::mover::DirCache::new()),
         cloud_write_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         play_rate: Arc::new(strm::PlayRateLimiter::default()),
     };
+    strm::spawn_work_sync_worker(state.clone(), strm_work_rx);
 
     // Built-in Emby reverse proxy (302 direct playback) on its own port.
     {
